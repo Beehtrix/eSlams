@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -1021,5 +1022,156 @@ def test_uci_async_caller_respects_ignored_sigint(tmp_path: Path) -> None:
         asyncio.run(run_from_async_caller())
     finally:
         trigger.join()
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or getattr(asyncio.Task, "cancelling", None) is None,
+    reason="requires POSIX signals and Task.cancelling",
+)
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGHUP", "SIGTERM"])
+def test_uci_async_caller_ignores_historical_cancellation_count(
+    tmp_path: Path, signal_name: str,
+) -> None:
+    termination_signal = getattr(signal, signal_name)
+    executable = tmp_path / "fake-delayed-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.5)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    handler_called = threading.Event()
+
+    async def run_from_async_caller() -> str:
+        task = asyncio.current_task()
+        assert task is not None
+        previous = signal.getsignal(termination_signal)
+
+        def reload_handler(signum: int, frame: object) -> None:
+            handler_called.set()
+
+        signal.signal(termination_signal, reload_handler)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        assert task.cancelling() == 1
+        try:
+            return UciChessAgent(executable, depth=4).act(_request()).action
+        finally:
+            signal.signal(termination_signal, previous)
+
+    def interrupt_after_start() -> None:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(os.getpid(), termination_signal)
+
+    trigger = threading.Thread(target=interrupt_after_start)
+    trigger.start()
+    try:
+        assert asyncio.run(run_from_async_caller()) == "e2e4"
+    finally:
+        trigger.join()
+    assert handler_called.is_set()
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(signal, "siginterrupt"),
+    reason="requires POSIX signals and siginterrupt",
+)
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+def test_uci_async_caller_preserves_loop_signal_restart_policy(
+    tmp_path: Path, signal_name: str,
+) -> None:
+    import ctypes
+
+    termination_signal = getattr(signal, signal_name)
+    executable = tmp_path / "fake-delayed-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.5)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    handler_called = threading.Event()
+
+    async def run_from_async_caller() -> str:
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(termination_signal)
+
+        def reload_handler() -> None:
+            handler_called.set()
+
+        loop.add_signal_handler(termination_signal, reload_handler)
+        try:
+            action = UciChessAgent(executable, depth=4).act(_request()).action
+            assert action == "e2e4"
+            read_fd, write_fd = os.pipe()
+            try:
+                def signal_then_write() -> None:
+                    time.sleep(0.1)
+                    os.kill(os.getpid(), termination_signal)
+                    time.sleep(0.1)
+                    os.write(write_fd, b"x")
+
+                writer = threading.Thread(target=signal_then_write)
+                writer.start()
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+                libc.read.restype = ctypes.c_ssize_t
+                buffer = ctypes.create_string_buffer(1)
+                ctypes.set_errno(0)
+                bytes_read = libc.read(read_fd, buffer, 1)
+                errno = ctypes.get_errno()
+                writer.join()
+                assert bytes_read == 1, f"read returned {bytes_read}, errno {errno}"
+                assert buffer.raw == b"x"
+            finally:
+                os.close(read_fd)
+                os.close(write_fd)
+            return action
+        finally:
+            loop.remove_signal_handler(termination_signal)
+            signal.signal(termination_signal, previous)
+
+    def interrupt_after_start() -> None:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(os.getpid(), termination_signal)
+
+    trigger = threading.Thread(target=interrupt_after_start)
+    trigger.start()
+    try:
+        assert asyncio.run(run_from_async_caller()) == "e2e4"
+    finally:
+        trigger.join()
+    assert handler_called.is_set()
     pid = int((tmp_path / "pid").read_text())
     assert _wait_until_stopped(pid)

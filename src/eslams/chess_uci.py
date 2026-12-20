@@ -9,6 +9,7 @@ import signal
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -234,6 +235,17 @@ class UciChessAgent:
         # instead of leaving the search running until the action deadline.
         stop = threading.Event()
         context = copy_context()
+        caller_task = asyncio.current_task()
+        initial_cancelling = (
+            getattr(caller_task, "cancelling", lambda: 0)() if caller_task is not None else 0
+        )
+
+        def has_new_cancellation() -> bool:
+            task = asyncio.current_task()
+            return (
+                task is not None
+                and getattr(task, "cancelling", lambda: 0)() > initial_cancelling
+            )
 
         def run_play() -> chess.Move | None:
             token = _CALLER_STOP.set(stop)
@@ -246,6 +258,7 @@ class UciChessAgent:
         future = executor.submit(context.run, run_play)
         previous_handlers: dict[int, object] = {}
         installed_handlers: dict[int, object] = {}
+        restartable_signals: set[int] = set()
         termination_signal: int | None = None
         if threading.current_thread() is threading.main_thread():
             signal_specs = [signal.SIGINT]
@@ -270,8 +283,7 @@ class UciChessAgent:
                                 if not _dispatch_loop_signal(signum):
                                     _previous(signum, frame)
                                 check_cancelled()
-                                task = asyncio.current_task()
-                                if task is None or getattr(task, "cancelling", lambda: 0)() == 0:
+                                if not has_new_cancellation():
                                     return
                             except BaseException:
                                 stop.set()
@@ -293,8 +305,7 @@ class UciChessAgent:
                                 if not _dispatch_loop_signal(signum):
                                     _previous(signum, frame)
                                 check_cancelled()
-                                task = asyncio.current_task()
-                                if task is None or getattr(task, "cancelling", lambda: 0)() == 0:
+                                if not has_new_cancellation():
                                     return
                                 # Cancellation was requested; stop the engine before
                                 # the blocked future.result() waits for the deadline.
@@ -305,14 +316,25 @@ class UciChessAgent:
                         stop.set()
                         raise _TerminationSignal(signum)
                     handler = terminate
+                loop_owned = _loop_signal_handle(sig) is not None
                 try:
                     signal.signal(sig, handler)
-                    previous_handlers[sig] = previous
-                    installed_handlers[sig] = handler
                 except (OSError, ValueError):
                     continue
+                if loop_owned and hasattr(signal, "siginterrupt"):
+                    with contextlib.suppress(OSError, ValueError):
+                        signal.siginterrupt(sig, False)
+                previous_handlers[sig] = previous
+                installed_handlers[sig] = handler
+                if loop_owned:
+                    restartable_signals.add(sig)
         try:
             try:
+                while not future.done():
+                    try:
+                        return future.result(timeout=0.05)
+                    except FutureTimeoutError:
+                        pass
                 return future.result()
             except _TerminationSignal as exc:
                 stop.set()
@@ -333,6 +355,9 @@ class UciChessAgent:
                     continue
                 with contextlib.suppress(OSError, ValueError):
                     signal.signal(sig, previous)
+                if sig in restartable_signals and hasattr(signal, "siginterrupt"):
+                    with contextlib.suppress(OSError, ValueError):
+                        signal.siginterrupt(sig, False)
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
