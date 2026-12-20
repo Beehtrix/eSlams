@@ -1669,6 +1669,68 @@ def _process_state(pid: int) -> str | None:
         return None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_job_control_forwards_cont_when_caller_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    state = chess_uci._EngineGroupState()
+    state.pid = 4321
+    previous = {signal.SIGTSTP: signal.SIG_DFL, signal.SIGCONT: signal.SIG_IGN}
+    installed: dict[int, object] = {}
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(chess_uci.signal, "getsignal", lambda sig: previous[sig])
+    monkeypatch.setattr(
+        chess_uci.signal,
+        "signal",
+        lambda sig, handler: installed.__setitem__(sig, handler),
+    )
+    monkeypatch.setattr(chess_uci.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    previous_handlers: dict[int, object] = {}
+    installed_handlers: dict[int, object] = {}
+    chess_uci._install_job_control_handlers(state, previous_handlers, installed_handlers)
+    assert signal.SIGCONT in installed_handlers
+    handler = installed_handlers[signal.SIGCONT]
+    assert callable(handler)
+    handler(signal.SIGCONT, None)
+    assert calls == [(4321, signal.SIGCONT)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_job_control_resumes_engine_after_non_suspending_tstp_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    state = chess_uci._EngineGroupState()
+    state.pid = 4322
+    handled: list[int] = []
+
+    def previous_handler(signum: int, frame: object) -> None:
+        handled.append(signum)
+
+    previous = {signal.SIGTSTP: previous_handler, signal.SIGCONT: signal.SIG_DFL}
+    installed: dict[int, object] = {}
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(chess_uci.signal, "getsignal", lambda sig: previous[sig])
+    monkeypatch.setattr(
+        chess_uci.signal,
+        "signal",
+        lambda sig, handler: installed.__setitem__(sig, handler),
+    )
+    monkeypatch.setattr(chess_uci.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    previous_handlers: dict[int, object] = {}
+    installed_handlers: dict[int, object] = {}
+    chess_uci._install_job_control_handlers(state, previous_handlers, installed_handlers)
+    handler = installed_handlers[signal.SIGTSTP]
+    assert callable(handler)
+    handler(signal.SIGTSTP, None)
+    assert handled == [signal.SIGTSTP]
+    assert (4322, signal.SIGTSTP) in calls
+    assert calls[-1] == (4322, signal.SIGCONT)
+
+
 @pytest.mark.skipif(
     os.name != "posix" or not Path("/proc/self/stat").exists(),
     reason="requires POSIX signals and /proc",

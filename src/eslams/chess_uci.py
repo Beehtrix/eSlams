@@ -84,7 +84,10 @@ def _install_job_control_handlers(
             previous = signal.getsignal(sig)
         except (OSError, ValueError):
             continue
-        if previous == signal.SIG_IGN:
+        # SIGCONT resumes a stopped process even when the caller ignores it, and
+        # the detached engine must resume with the caller too. SIGTSTP stays
+        # skipped when ignored: no stop happens, so there is nothing to forward.
+        if previous == signal.SIG_IGN and name != "SIGCONT":
             continue
         if name == "SIGTSTP":
 
@@ -100,6 +103,13 @@ def _install_job_control_handlers(
                     finally:
                         with contextlib.suppress(OSError, ValueError):
                             signal.signal(signum, suspend)
+                        # This runs when the saved handler returns, which happens
+                        # without suspension when the handler does not stop the
+                        # caller. Resume the engine unless the caller stayed
+                        # stopped (in that case SIGCONT forwarding handles it).
+                        resume_signal = getattr(signal, "SIGCONT", None)
+                        if resume_signal is not None:
+                            _signal_engine_group(engine_group, resume_signal)
                     return
                 try:
                     # Restore the default stop so this process really suspends,
