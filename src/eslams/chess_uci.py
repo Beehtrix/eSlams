@@ -119,6 +119,12 @@ def _install_job_control_handlers(
                 finally:
                     with contextlib.suppress(OSError, ValueError):
                         signal.signal(signum, suspend)
+                    # An orphaned caller keeps running after the self-signal
+                    # (the kernel ignores default SIGTSTP for it); resume the
+                    # engine so it does not stay stopped while the caller polls.
+                    resume_signal = getattr(signal, "SIGCONT", None)
+                    if resume_signal is not None:
+                        _signal_engine_group(engine_group, resume_signal)
 
             handler = suspend
         else:
@@ -440,6 +446,7 @@ class UciChessAgent:
         except RuntimeError:
             previous_handlers: dict[int, object] = {}
             installed_handlers: dict[int, object] = {}
+            termination_signal: int | None = None
             token = _ENGINE_GROUP.set(engine_group)
             try:
                 if threading.current_thread() is threading.main_thread():
@@ -448,10 +455,48 @@ class UciChessAgent:
                         previous_handlers,
                         installed_handlers,
                     )
-                return asyncio.run(self._play(board))
+                    if os.name == "posix":
+                        for name in ("SIGHUP", "SIGTERM"):
+                            candidate = getattr(signal, name, None)
+                            if candidate is None:
+                                continue
+                            sig = candidate
+                            try:
+                                previous = signal.getsignal(sig)
+                            except (OSError, ValueError):
+                                continue
+                            if previous == signal.SIG_IGN:
+                                continue
+
+                            def terminate(
+                                signum: int,
+                                frame: object,
+                                _previous: object = previous,
+                            ) -> None:
+                                _signal_engine_group(engine_group, signum)
+                                raise _TerminationSignal(signum)
+
+                            previous_handlers[sig] = previous
+                            installed_handlers[sig] = terminate
+                            try:
+                                signal.signal(sig, terminate)
+                            except (OSError, ValueError):
+                                previous_handlers.pop(sig, None)
+                                installed_handlers.pop(sig, None)
+                try:
+                    return asyncio.run(self._play(board))
+                except _TerminationSignal as exc:
+                    termination_signal = exc.signum
+                    return None
             finally:
                 _restore_signal_handlers(previous_handlers, installed_handlers, set())
                 _ENGINE_GROUP.reset(token)
+            if termination_signal is not None:
+                previous = previous_handlers.get(
+                    termination_signal,
+                    getattr(signal, "SIG_DFL", None),
+                )
+                _resume_termination(termination_signal, previous)
 
         # A synchronous library caller may already own the thread's event loop.
         # Join this worker so even a cancelled run waits for the engine to exit.
