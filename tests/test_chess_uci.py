@@ -17,7 +17,7 @@ import pytest
 
 from eslams import RunConfig, Runner, UciChessAgent
 from eslams.agents import AgentError, HttpAgent
-from eslams.deadlines import ExecutionCancelled
+from eslams.deadlines import ExecutionCancelled, action_deadline
 from eslams.protocol import ActRequest, AgentIdentity, ArenaIdentity
 from eslams.runner import RunResult
 
@@ -1609,3 +1609,174 @@ def test_dispatch_checks_suppression_before_draining_more_wakeup_bytes(
         assert processed == []
     finally:
         _reset_loop_signal_state(chess_uci)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_non_main_caller_cleanup_preserves_active_loop_signal_state(
+    tmp_path: Path,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    executable = tmp_path / "fake-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    agent = UciChessAgent(executable, depth=4)
+    _reset_loop_signal_state(chess_uci)
+    chess_uci._forwarded_loop_signals.update({signal.SIGTERM})
+    chess_uci._suppressed_loop_deliveries.add(signal.SIGHUP)
+    errors: list[BaseException] = []
+
+    async def call_from_worker() -> None:
+        with action_deadline(10_000):
+            assert agent._play_sync(chess.Board()) == chess.Move.from_uci("e2e4")
+
+    def worker() -> None:
+        try:
+            asyncio.run(call_from_worker())
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    try:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert errors == []
+        assert chess_uci._forwarded_loop_signals == {signal.SIGTERM}
+        assert chess_uci._suppressed_loop_deliveries == {signal.SIGHUP}
+    finally:
+        _reset_loop_signal_state(chess_uci)
+
+
+def _process_state(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return stat[stat.rindex(")") + 2]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not Path("/proc/self/stat").exists(),
+    reason="requires POSIX signals and /proc",
+)
+def test_uci_posix_job_control_suspends_and_resumes_engine(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-hang"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('engine.pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.protocol import ActRequest, AgentIdentity, ArenaIdentity\n"
+        "request = ActRequest(\n"
+        "    protocol_version='eslams-act-v2',\n"
+        "    run_id='job-control',\n"
+        "    episode_id='episode',\n"
+        "    turn_id=0,\n"
+        "    arena=ArenaIdentity('chess', '1.2.0'),\n"
+        "    agent=AgentIdentity('uci-chess', '1.0.0'),\n"
+        "    active_player='player_1',\n"
+        "    observation={\n"
+        "        'fen': 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',\n"
+        "        'san_history': [],\n"
+        "    },\n"
+        "    legal_actions=['e2e4'],\n"
+        "    action_schema={},\n"
+        "    history=[],\n"
+        "    time_budget_ms=6000,\n"
+        "    memory_policy='current_observation_plus_public_history',\n"
+        ")\n"
+        "try:\n"
+        "    UciChessAgent(Path(sys.argv[1]), depth=4).act(request)\n"
+        "except TimeoutError:\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.Popen(
+        [sys.executable, str(caller), str(engine)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        preexec_fn=os.setpgrp,
+    )
+    engine_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "engine.pid").exists() and time.monotonic() < deadline:
+            assert process.poll() is None
+            time.sleep(0.01)
+        engine_pid = int((tmp_path / "engine.pid").read_text())
+        # Suspending the foreground job must also stop the detached engine.
+        os.killpg(process.pid, signal.SIGTSTP)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if _process_state(process.pid) in {"T", "t"} and _process_state(engine_pid) in {
+                "T",
+                "t",
+            }:
+                break
+            time.sleep(0.01)
+        assert _process_state(process.pid) in {"T", "t"}
+        assert _process_state(engine_pid) in {"T", "t"}
+        # Continuing the foreground job must resume the engine too.
+        os.killpg(process.pid, signal.SIGCONT)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if _process_state(process.pid) not in {"T", "t", "Z", None} and _process_state(
+                engine_pid
+            ) not in {"T", "t", None}:
+                break
+            time.sleep(0.01)
+        assert _process_state(process.pid) not in {"T", "t", "Z", None}
+        assert _process_state(engine_pid) not in {"T", "t", None}
+        process.wait(timeout=10)
+        stderr = process.stderr.read().decode() if process.stderr is not None else ""
+        assert process.returncode == 0, stderr
+        assert _wait_until_stopped(engine_pid)
+    finally:
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+        if engine_pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(engine_pid, signal.SIGKILL)
+        if process.stderr is not None:
+            process.stderr.close()

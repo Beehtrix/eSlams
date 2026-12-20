@@ -38,6 +38,120 @@ _forwarded_loop_signals: set[int] = set()
 _suppressed_loop_deliveries: set[int] = set()
 
 
+class _EngineGroupState:
+    """Process group of the engine owned by the current synchronous caller."""
+
+    def __init__(self) -> None:
+        self.pid: int | None = None
+
+
+_ENGINE_GROUP: ContextVar[_EngineGroupState | None] = ContextVar(
+    "eslams_uci_engine_group",
+    default=None,
+)
+
+
+def _signal_engine_group(state: _EngineGroupState | None, signum: int) -> None:
+    if os.name != "posix" or state is None:
+        return
+    pid = state.pid
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        os.killpg(pid, signum)
+
+
+def _install_job_control_handlers(
+    engine_group: _EngineGroupState,
+    previous_handlers: dict[int, object],
+    installed_handlers: dict[int, object],
+) -> None:
+    """Forward terminal stop/continue signals to the engine process group.
+
+    The engine runs in its own process group (``setpgrp=True``), so a terminal
+    Ctrl-Z or job-control continuation reaches only the caller. Forward both
+    signals to the engine group so it stops and resumes with the caller instead
+    of outliving a suspension while the caller's deadline polling is stopped.
+    """
+    if os.name != "posix":
+        return
+    for name in ("SIGTSTP", "SIGCONT"):
+        candidate = getattr(signal, name, None)
+        if candidate is None:
+            continue
+        sig = candidate
+        try:
+            previous = signal.getsignal(sig)
+        except (OSError, ValueError):
+            continue
+        if previous == signal.SIG_IGN:
+            continue
+        if name == "SIGTSTP":
+
+            def suspend(
+                signum: int,
+                frame: object,
+                _previous: object = previous,
+            ) -> None:
+                _signal_engine_group(engine_group, signum)
+                if callable(_previous):
+                    try:
+                        _previous(signum, frame)
+                    finally:
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.signal(signum, suspend)
+                    return
+                try:
+                    # Restore the default stop so this process really suspends,
+                    # then reinstall forwarding when SIGCONT resumes it.
+                    signal.signal(signum, signal.SIG_DFL)
+                    os.kill(os.getpid(), signum)
+                finally:
+                    with contextlib.suppress(OSError, ValueError):
+                        signal.signal(signum, suspend)
+
+            handler = suspend
+        else:
+
+            def resume(
+                signum: int,
+                frame: object,
+                _previous: object = previous,
+            ) -> None:
+                _signal_engine_group(engine_group, signum)
+                if callable(_previous):
+                    _previous(signum, frame)
+
+            handler = resume
+        previous_handlers[sig] = previous
+        installed_handlers[sig] = handler
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            previous_handlers.pop(sig, None)
+            installed_handlers.pop(sig, None)
+            continue
+
+
+def _restore_signal_handlers(
+    previous_handlers: dict[int, object],
+    installed_handlers: dict[int, object],
+    restartable_signals: set[int],
+) -> None:
+    for sig, previous in previous_handlers.items():
+        try:
+            current_handler = signal.getsignal(sig)
+        except (OSError, ValueError):
+            continue
+        if current_handler is not installed_handlers.get(sig):
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(sig, previous)
+        if sig in restartable_signals and hasattr(signal, "siginterrupt"):
+            with contextlib.suppress(OSError, ValueError):
+                signal.siginterrupt(sig, False)
+
+
 def _is_loop_signal_dispatcher(handler: object) -> bool:
     """Return whether a native handler is asyncio's loop signal dispatcher."""
     if handler is None:
@@ -310,10 +424,24 @@ class UciChessAgent:
         return ActResponse(action=move.uci(), metadata={"uci_search_depth": self.depth})
 
     def _play_sync(self, board: chess.Board) -> chess.Move | None:
+        engine_group = _EngineGroupState()
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self._play(board))
+            previous_handlers: dict[int, object] = {}
+            installed_handlers: dict[int, object] = {}
+            token = _ENGINE_GROUP.set(engine_group)
+            try:
+                if threading.current_thread() is threading.main_thread():
+                    _install_job_control_handlers(
+                        engine_group,
+                        previous_handlers,
+                        installed_handlers,
+                    )
+                return asyncio.run(self._play(board))
+            finally:
+                _restore_signal_handlers(previous_handlers, installed_handlers, set())
+                _ENGINE_GROUP.reset(token)
 
         # A synchronous library caller may already own the thread's event loop.
         # Join this worker so even a cancelled run waits for the engine to exit.
@@ -335,9 +463,11 @@ class UciChessAgent:
 
         def run_play() -> chess.Move | None:
             token = _CALLER_STOP.set(stop)
+            group_token = _ENGINE_GROUP.set(engine_group)
             try:
                 return asyncio.run(self._play(board))
             finally:
+                _ENGINE_GROUP.reset(group_token)
                 _CALLER_STOP.reset(token)
 
         executor = ThreadPoolExecutor(max_workers=1)
@@ -442,6 +572,11 @@ class UciChessAgent:
                     if loop_owned and hasattr(signal, "siginterrupt"):
                         with contextlib.suppress(OSError, ValueError):
                             signal.siginterrupt(sig, False)
+                _install_job_control_handlers(
+                    engine_group,
+                    previous_handlers,
+                    installed_handlers,
+                )
             try:
                 while not future.done():
                     try:
@@ -459,20 +594,17 @@ class UciChessAgent:
                 stop.set()
                 raise
         finally:
-            for sig, previous in previous_handlers.items():
-                try:
-                    current_handler = signal.getsignal(sig)
-                except (OSError, ValueError):
-                    continue
-                if current_handler is not installed_handlers.get(sig):
-                    continue
-                with contextlib.suppress(OSError, ValueError):
-                    signal.signal(sig, previous)
-                if sig in restartable_signals and hasattr(signal, "siginterrupt"):
-                    with contextlib.suppress(OSError, ValueError):
-                        signal.siginterrupt(sig, False)
-            _forwarded_loop_signals.clear()
-            _suppressed_loop_deliveries.clear()
+            _restore_signal_handlers(
+                previous_handlers,
+                installed_handlers,
+                restartable_signals,
+            )
+            # Only the main-thread invocation that installed signal handlers
+            # owns the shared forwarding state. A concurrent action that ran on
+            # another thread must not clear the active caller's bookkeeping.
+            if installed_handlers:
+                _forwarded_loop_signals.clear()
+                _suppressed_loop_deliveries.clear()
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
@@ -502,6 +634,12 @@ class UciChessAgent:
             ),
             timeout=remaining_seconds(deadline),
         )
+        group_state = _ENGINE_GROUP.get()
+        if group_state is not None:
+            process = transport.get_extra_info("subprocess")
+            pid = getattr(process, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                group_state.pid = pid
         search = asyncio.create_task(self._search(engine, board))
         try:
             while True:
@@ -531,6 +669,8 @@ class UciChessAgent:
                     await engine.returncode
                 finally:
                     await asyncio.gather(search, return_exceptions=True)
+                    if group_state is not None:
+                        group_state.pid = None
 
     async def _search(
         self,
