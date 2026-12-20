@@ -32,7 +32,7 @@ _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
 )
 
 
-def _loop_signal_handle(signum: int) -> object | None:
+def _loop_signal_handle(signum: int) -> tuple[object, object] | None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -40,17 +40,44 @@ def _loop_signal_handle(signum: int) -> object | None:
     handlers = getattr(loop, "_signal_handlers", None)
     if not isinstance(handlers, dict):
         return None
-    return handlers.get(signum)
+    handle = handlers.get(signum)
+    if handle is None:
+        return None
+    return loop, handle
+
+
+def _consume_loop_signal_delivery(loop: object, signum: int) -> None:
+    """Remove the wakeup byte that would dispatch this signal a second time."""
+    wakeup_socket = getattr(loop, "_ssock", None)
+    recv = getattr(wakeup_socket, "recv", None)
+    if recv is None:
+        return
+    pending = bytearray()
+    try:
+        while True:
+            byte = recv(1)
+            if not byte:
+                break
+            if byte[0] == signum:
+                break
+            pending.extend(byte)
+    except (BlockingIOError, InterruptedError, OSError):
+        pass
+    process_data = getattr(loop, "_process_self_data", None)
+    if pending and callable(process_data):
+        process_data(pending)
 
 
 def _dispatch_loop_signal(signum: int) -> bool:
     """Run the loop's signal callback directly while the loop is blocked."""
-    handle = _loop_signal_handle(signum)
-    if handle is None:
+    found = _loop_signal_handle(signum)
+    if found is None:
         return False
+    loop, handle = found
     callback = getattr(handle, "_callback", None)
     args = getattr(handle, "_args", ())
     if callback is not None:
+        _consume_loop_signal_delivery(loop, signum)
         callback(*args)
     return True
 
