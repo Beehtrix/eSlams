@@ -734,6 +734,73 @@ def test_uci_async_caller_dispatches_loop_signal_once(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_async_caller_dispatches_overlapping_loop_signals_once(tmp_path: Path) -> None:
+    executable = tmp_path / "fake-delayed-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.5)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    hup_calls: list[int] = []
+    term_calls: list[int] = []
+
+    async def run_from_async_caller() -> str:
+        loop = asyncio.get_running_loop()
+        previous_hup = signal.getsignal(signal.SIGHUP)
+        previous_term = signal.getsignal(signal.SIGTERM)
+
+        def reload_handler() -> None:
+            hup_calls.append(1)
+
+        def shutdown_handler() -> None:
+            term_calls.append(1)
+
+        loop.add_signal_handler(signal.SIGHUP, reload_handler)
+        loop.add_signal_handler(signal.SIGTERM, shutdown_handler)
+        try:
+            action = UciChessAgent(executable, depth=4).act(_request()).action
+            await asyncio.sleep(0.05)
+            return action
+        finally:
+            loop.remove_signal_handler(signal.SIGHUP)
+            loop.remove_signal_handler(signal.SIGTERM)
+            signal.signal(signal.SIGHUP, previous_hup)
+            signal.signal(signal.SIGTERM, previous_term)
+
+    def interrupt_with_both() -> None:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # SIGTERM's wakeup byte precedes SIGHUP's, but Python dispatches
+        # SIGHUP's handler first because signal numbers run low to high.
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    trigger = threading.Thread(target=interrupt_with_both)
+    trigger.start()
+    try:
+        assert asyncio.run(run_from_async_caller()) == "e2e4"
+    finally:
+        trigger.join()
+    assert hup_calls == [1]
+    assert term_calls == [1]
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_keeps_signal_callback_disposition_change(
     tmp_path: Path,

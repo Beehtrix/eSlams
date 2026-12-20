@@ -34,6 +34,8 @@ _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
 )
 _loop_signal_dispatch_active: bool = False
 _deferred_loop_signals: list[tuple[object, object, int]] = []
+_forwarded_loop_signals: set[int] = set()
+_drained_forwarded_signals: dict[int, int] = {}
 
 
 def _is_loop_signal_dispatcher(handler: object) -> bool:
@@ -70,12 +72,17 @@ def _loop_signal_handle(
     return _loop_signal_entry(signum)
 
 
-def _consume_loop_signal_delivery(loop: object, signum: int) -> None:
-    """Remove the wakeup byte that would dispatch this signal a second time."""
+def _consume_loop_signal_delivery(loop: object, signum: int) -> list[int]:
+    """Remove the wakeup byte that would dispatch this signal a second time.
+
+    Return the other signals whose wakeup bytes were drained first so the
+    caller can forward those loop-owned signals directly instead of scheduling
+    them for a second delivery.
+    """
     wakeup_socket = getattr(loop, "_ssock", None)
     recv = getattr(wakeup_socket, "recv", None)
     if recv is None:
-        return
+        return []
     pending = bytearray()
     try:
         while True:
@@ -87,9 +94,7 @@ def _consume_loop_signal_delivery(loop: object, signum: int) -> None:
             pending.extend(byte)
     except (BlockingIOError, InterruptedError, OSError):
         pass
-    process_data = getattr(loop, "_process_self_data", None)
-    if pending and callable(process_data):
-        process_data(pending)
+    return list(pending)
 
 
 def _run_loop_signal_handler(loop: object, handle: object) -> None:
@@ -131,13 +136,33 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
     loop, handle = found
     if getattr(handle, "_callback", None) is None:
         return True
-    _consume_loop_signal_delivery(loop, signum)
+    drained = _consume_loop_signal_delivery(loop, signum) or ()
+    if _drained_forwarded_signals.get(signum):
+        _drained_forwarded_signals[signum] -= 1
+        if _drained_forwarded_signals[signum] == 0:
+            del _drained_forwarded_signals[signum]
+        return True
+    pending_entries: list[tuple[object, object, int]] = []
+    unhandled = bytearray()
+    for other in drained:
+        if other in _forwarded_loop_signals:
+            other_found = _loop_signal_entry(other)
+            if other_found is not None and getattr(other_found[1], "_callback", None) is not None:
+                pending_entries.append((other_found[0], other_found[1], other))
+                _drained_forwarded_signals[other] = _drained_forwarded_signals.get(other, 0) + 1
+                continue
+        unhandled.append(other)
+    process_data = getattr(loop, "_process_self_data", None)
+    if unhandled and callable(process_data):
+        process_data(unhandled)
     if _loop_signal_dispatch_active:
         _deferred_loop_signals.append((loop, handle, signum))
+        _deferred_loop_signals.extend(pending_entries)
         return True
     _loop_signal_dispatch_active = True
     try:
         _run_loop_signal_handler(loop, handle)
+        _deferred_loop_signals.extend(pending_entries)
         while _deferred_loop_signals:
             pending_loop, pending_handle, _ = _deferred_loop_signals.pop(0)
             _run_loop_signal_handler(pending_loop, pending_handle)
@@ -406,6 +431,8 @@ class UciChessAgent:
                         installed_handlers.pop(sig, None)
                         restartable_signals.discard(sig)
                         continue
+                    if loop_owned:
+                        _forwarded_loop_signals.add(sig)
                     if loop_owned and hasattr(signal, "siginterrupt"):
                         with contextlib.suppress(OSError, ValueError):
                             signal.siginterrupt(sig, False)
@@ -438,6 +465,8 @@ class UciChessAgent:
                 if sig in restartable_signals and hasattr(signal, "siginterrupt"):
                     with contextlib.suppress(OSError, ValueError):
                         signal.siginterrupt(sig, False)
+            _forwarded_loop_signals.clear()
+            _drained_forwarded_signals.clear()
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
