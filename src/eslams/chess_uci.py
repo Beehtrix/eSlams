@@ -78,7 +78,11 @@ def _dispatch_loop_signal(signum: int) -> bool:
     args = getattr(handle, "_args", ())
     if callback is not None:
         _consume_loop_signal_delivery(loop, signum)
-        callback(*args)
+        context = getattr(handle, "_context", None)
+        if context is not None:
+            context.run(callback, *args)
+        else:
+            callback(*args)
     return True
 
 
@@ -207,6 +211,7 @@ class UciChessAgent:
         executor = ThreadPoolExecutor(max_workers=1)
         future = executor.submit(context.run, run_play)
         previous_handlers: dict[int, object] = {}
+        installed_handlers: dict[int, object] = {}
         termination_signal: int | None = None
         if threading.current_thread() is threading.main_thread():
             signal_specs = [signal.SIGINT]
@@ -269,6 +274,7 @@ class UciChessAgent:
                 try:
                     signal.signal(sig, handler)
                     previous_handlers[sig] = previous
+                    installed_handlers[sig] = handler
                 except (OSError, ValueError):
                     continue
         try:
@@ -285,6 +291,12 @@ class UciChessAgent:
                 raise
         finally:
             for sig, previous in previous_handlers.items():
+                try:
+                    current_handler = signal.getsignal(sig)
+                except (OSError, ValueError):
+                    continue
+                if current_handler is not installed_handlers.get(sig):
+                    continue
                 with contextlib.suppress(OSError, ValueError):
                     signal.signal(sig, previous)
             executor.shutdown(wait=True)
