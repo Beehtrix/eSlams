@@ -30,6 +30,8 @@ from eslams.protocol import ActRequest, ActResponse
 _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
     "eslams_uci_caller_stop", default=None,
 )
+_loop_signal_dispatch_active: bool = False
+_deferred_loop_signals: list[tuple[object, object, int]] = []
 
 
 def _loop_signal_handle(signum: int) -> tuple[object, object] | None:
@@ -68,21 +70,53 @@ def _consume_loop_signal_delivery(loop: object, signum: int) -> None:
         process_data(pending)
 
 
-def _dispatch_loop_signal(signum: int) -> bool:
-    """Run the loop's signal callback directly while the loop is blocked."""
-    found = _loop_signal_handle(signum)
-    if found is None:
-        return False
-    loop, handle = found
+def _run_loop_signal_handler(loop: object, handle: object) -> None:
+    """Invoke a loop signal callback with asyncio's context and error handling."""
     callback = getattr(handle, "_callback", None)
+    if callback is None:
+        return
     args = getattr(handle, "_args", ())
-    if callback is not None:
-        _consume_loop_signal_delivery(loop, signum)
-        context = getattr(handle, "_context", None)
+    context = getattr(handle, "_context", None)
+    try:
         if context is not None:
             context.run(callback, *args)
         else:
             callback(*args)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException as exc:
+        report = getattr(loop, "call_exception_handler", None)
+        if callable(report):
+            report({
+                "message": f"Exception in callback {handle!r}",
+                "exception": exc,
+                "handle": handle,
+            })
+        else:
+            raise
+
+
+def _dispatch_loop_signal(signum: int) -> bool:
+    """Run the loop's signal callback directly while the loop is blocked."""
+    global _loop_signal_dispatch_active
+    found = _loop_signal_handle(signum)
+    if found is None:
+        return False
+    loop, handle = found
+    if getattr(handle, "_callback", None) is None:
+        return True
+    _consume_loop_signal_delivery(loop, signum)
+    if _loop_signal_dispatch_active:
+        _deferred_loop_signals.append((loop, handle, signum))
+        return True
+    _loop_signal_dispatch_active = True
+    try:
+        _run_loop_signal_handler(loop, handle)
+        while _deferred_loop_signals:
+            pending_loop, pending_handle, _ = _deferred_loop_signals.pop(0)
+            _run_loop_signal_handler(pending_loop, pending_handle)
+    finally:
+        _loop_signal_dispatch_active = False
     return True
 
 
