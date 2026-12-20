@@ -29,7 +29,8 @@ from eslams.deadlines import (
 from eslams.protocol import ActRequest, ActResponse
 
 _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
-    "eslams_uci_caller_stop", default=None,
+    "eslams_uci_caller_stop",
+    default=None,
 )
 _loop_signal_dispatch_active: bool = False
 _deferred_loop_signals: list[tuple[object, object, int]] = []
@@ -61,7 +62,8 @@ def _loop_signal_entry(signum: int) -> tuple[object, object] | None:
 
 
 def _loop_signal_handle(
-    signum: int, native_handler: object,
+    signum: int,
+    native_handler: object,
 ) -> tuple[object, object] | None:
     if not _is_loop_signal_dispatcher(native_handler):
         return None
@@ -107,11 +109,13 @@ def _run_loop_signal_handler(loop: object, handle: object) -> None:
     except BaseException as exc:
         report = getattr(loop, "call_exception_handler", None)
         if callable(report):
-            report({
-                "message": f"Exception in callback {handle!r}",
-                "exception": exc,
-                "handle": handle,
-            })
+            report(
+                {
+                    "message": f"Exception in callback {handle!r}",
+                    "exception": exc,
+                    "handle": handle,
+                }
+            )
         else:
             raise
 
@@ -138,8 +142,38 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
             pending_loop, pending_handle, _ = _deferred_loop_signals.pop(0)
             _run_loop_signal_handler(pending_loop, pending_handle)
     finally:
+        _deferred_loop_signals.clear()
         _loop_signal_dispatch_active = False
     return True
+
+
+def _keep_loop_signal_forwarding(
+    signum: int,
+    installed_handler: object,
+    loop_owned: bool,
+) -> None:
+    """Keep forwarding after a loop callback re-registers the same signal.
+
+    ``loop.add_signal_handler`` replaces the temporary OS handler with
+    asyncio's native no-op dispatcher. While the synchronous caller is blocked
+    in ``future.result()``, the loop cannot run that dispatcher, so reinstall
+    our forwarding handler when the updated disposition is still loop-owned.
+    """
+    if not loop_owned or installed_handler is None:
+        return
+    try:
+        current = signal.getsignal(signum)
+    except (OSError, ValueError):
+        return
+    if current is installed_handler or not _is_loop_signal_dispatcher(current):
+        return
+    try:
+        signal.signal(signum, installed_handler)  # type: ignore[arg-type]
+    except (OSError, ValueError):
+        return
+    if hasattr(signal, "siginterrupt"):
+        with contextlib.suppress(OSError, ValueError):
+            signal.siginterrupt(signum, False)
 
 
 class _CallerInterrupted(Exception):
@@ -183,7 +217,8 @@ def _kill_engine_process_group(transport: asyncio.SubprocessTransport) -> None:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True, check=False,
+                capture_output=True,
+                check=False,
             )
         return
     try:
@@ -264,8 +299,7 @@ class UciChessAgent:
         def has_new_cancellation() -> bool:
             task = asyncio.current_task()
             return (
-                task is not None
-                and getattr(task, "cancelling", lambda: 0)() > initial_cancelling
+                task is not None and getattr(task, "cancelling", lambda: 0)() > initial_cancelling
             )
 
         def run_play() -> chess.Move | None:
@@ -298,8 +332,10 @@ class UciChessAgent:
                         continue
                     loop_owned = _loop_signal_handle(sig, previous) is not None
                     if sig == signal.SIGINT:
+
                         def interrupt(
-                            signum: int, frame: object,
+                            signum: int,
+                            frame: object,
                             _previous: object = previous,
                             _loop_owned: bool = loop_owned,
                         ) -> None:
@@ -307,6 +343,12 @@ class UciChessAgent:
                                 try:
                                     if not _dispatch_loop_signal(signum, _loop_owned):
                                         _previous(signum, frame)
+                                    else:
+                                        _keep_loop_signal_forwarding(
+                                            signum,
+                                            installed_handlers.get(signum),
+                                            _loop_owned,
+                                        )
                                     check_cancelled()
                                     if not has_new_cancellation():
                                         return
@@ -317,10 +359,13 @@ class UciChessAgent:
                                 raise KeyboardInterrupt
                             stop.set()
                             raise KeyboardInterrupt
+
                         handler = interrupt
                     else:
+
                         def terminate(
-                            signum: int, frame: object,
+                            signum: int,
+                            frame: object,
                             _previous: object = previous,
                             _loop_owned: bool = loop_owned,
                         ) -> None:
@@ -331,6 +376,12 @@ class UciChessAgent:
                                 try:
                                     if not _dispatch_loop_signal(signum, _loop_owned):
                                         _previous(signum, frame)
+                                    else:
+                                        _keep_loop_signal_forwarding(
+                                            signum,
+                                            installed_handlers.get(signum),
+                                            _loop_owned,
+                                        )
                                     check_cancelled()
                                     if not has_new_cancellation():
                                         return
@@ -342,6 +393,7 @@ class UciChessAgent:
                                     raise
                             stop.set()
                             raise _TerminationSignal(signum)
+
                         handler = terminate
                     previous_handlers[sig] = previous
                     installed_handlers[sig] = handler
@@ -389,7 +441,8 @@ class UciChessAgent:
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
-                termination_signal, getattr(signal, "SIG_DFL", None),
+                termination_signal,
+                getattr(signal, "SIG_DFL", None),
             )
             _resume_termination(termination_signal, previous)
             check_cancelled()
@@ -406,8 +459,11 @@ class UciChessAgent:
         env = {key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ}
         transport, engine = await asyncio.wait_for(
             chess.engine.UciProtocol.popen(
-                [str(self.executable)], env=env, cwd=self.executable.parent,
-                stderr=subprocess.DEVNULL, setpgrp=True,
+                [str(self.executable)],
+                env=env,
+                cwd=self.executable.parent,
+                stderr=subprocess.DEVNULL,
+                setpgrp=True,
             ),
             timeout=remaining_seconds(deadline),
         )
@@ -442,11 +498,14 @@ class UciChessAgent:
                     await asyncio.gather(search, return_exceptions=True)
 
     async def _search(
-        self, engine: chess.engine.UciProtocol, board: chess.Board,
+        self,
+        engine: chess.engine.UciProtocol,
+        board: chess.Board,
     ) -> chess.Move | None:
         await engine.initialize()
         options = {"Threads": 1, "Hash": 16}
-        await engine.configure({name: value for name, value in options.items()
-                                if name in engine.options})
+        await engine.configure(
+            {name: value for name, value in options.items() if name in engine.options}
+        )
         result = await engine.play(board, chess.engine.Limit(depth=self.depth), ponder=False)
         return result.move

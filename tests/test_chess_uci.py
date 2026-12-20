@@ -79,12 +79,14 @@ def test_uci_is_explicit_and_local(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="local, unofficial chess"):
             Runner().run(RunConfig(agent_1=engine, output_dir=tmp_path, **context))
     with pytest.raises(ValueError, match="local agents on all seats"):
-        Runner().run(RunConfig(
-            arena_id="chess",
-            agent_1=engine,
-            agent_2=HttpAgent("https://example.invalid"),
-            output_dir=tmp_path,
-        ))
+        Runner().run(
+            RunConfig(
+                arena_id="chess",
+                agent_1=engine,
+                agent_2=HttpAgent("https://example.invalid"),
+                output_dir=tmp_path,
+            )
+        )
     with pytest.raises(AgentError, match="valid chess FEN"):
         engine.act(replace(_request(), observation={"fen": "malformed"}))
 
@@ -249,13 +251,15 @@ def test_runner_waits_for_interrupted_uci_cleanup(tmp_path: Path, failure: str) 
         cancelled.set()
 
     async def run_from_async_caller() -> RunResult:
-        return Runner().run(RunConfig(
-            arena_id="chess",
-            agent_1=ObservedCleanupAgent(executable),
-            output_dir=tmp_path / "runs",
-            cancellation=cancelled if failure == "operator_cancelled" else None,
-            time_budget_ms=750 if failure == "provider_timeout" else None,
-        ))
+        return Runner().run(
+            RunConfig(
+                arena_id="chess",
+                agent_1=ObservedCleanupAgent(executable),
+                output_dir=tmp_path / "runs",
+                cancellation=cancelled if failure == "operator_cancelled" else None,
+                time_budget_ms=750 if failure == "provider_timeout" else None,
+            )
+        )
 
     trigger = None
     if failure == "operator_cancelled":
@@ -272,9 +276,11 @@ def test_runner_waits_for_interrupted_uci_cleanup(tmp_path: Path, failure: str) 
         if trigger is not None:
             trigger.join()
 
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 def test_uci_cleanup_helper_failure_still_closes_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "fake-e2e4"
     executable.write_text(
@@ -335,12 +341,14 @@ def test_uci_async_caller_respects_custom_sigint_handler(tmp_path: Path) -> None
 
         signal.signal(signal.SIGINT, custom_handler)
         try:
-            return Runner().run(RunConfig(
-                arena_id="chess",
-                agent_1=UciChessAgent(executable, depth=4),
-                output_dir=tmp_path / "runs",
-                cancellation=cancelled,
-            ))
+            return Runner().run(
+                RunConfig(
+                    arena_id="chess",
+                    agent_1=UciChessAgent(executable, depth=4),
+                    output_dir=tmp_path / "runs",
+                    cancellation=cancelled,
+                )
+            )
         finally:
             signal.signal(signal.SIGINT, previous)
 
@@ -368,7 +376,8 @@ def test_uci_async_caller_respects_custom_sigint_handler(tmp_path: Path) -> None
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_caller_termination_signal_stops_engine(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     engine = tmp_path / "fake-hang"
@@ -406,7 +415,10 @@ def test_uci_caller_termination_signal_stops_engine(
     env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
     process = subprocess.Popen(
         [sys.executable, str(caller), str(engine)],
-        cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     try:
         deadline = time.monotonic() + 10
@@ -426,6 +438,7 @@ def test_uci_caller_termination_signal_stops_engine(
             process.wait(timeout=5)
         if process.stderr is not None:
             process.stderr.close()
+
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 def test_uci_async_caller_respects_returning_custom_sigterm_handler(tmp_path: Path) -> None:
@@ -458,12 +471,14 @@ def test_uci_async_caller_respects_returning_custom_sigterm_handler(tmp_path: Pa
 
         signal.signal(signal.SIGTERM, custom_handler)
         try:
-            return Runner().run(RunConfig(
-                arena_id="chess",
-                agent_1=UciChessAgent(executable, depth=4),
-                output_dir=tmp_path / "runs",
-                cancellation=cancelled,
-            ))
+            return Runner().run(
+                RunConfig(
+                    arena_id="chess",
+                    agent_1=UciChessAgent(executable, depth=4),
+                    output_dir=tmp_path / "runs",
+                    cancellation=cancelled,
+                )
+            )
         finally:
             signal.signal(signal.SIGTERM, previous)
 
@@ -491,7 +506,8 @@ def test_uci_async_caller_respects_returning_custom_sigterm_handler(tmp_path: Pa
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_stops_when_saved_handler_cancels_task(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-hang"
@@ -602,7 +618,8 @@ def test_uci_async_caller_stops_when_loop_handler_cancels_task(tmp_path: Path) -
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGHUP", "SIGTERM"])
 def test_uci_async_caller_preserves_search_when_saved_handler_returns(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -657,7 +674,8 @@ def test_uci_async_caller_preserves_search_when_saved_handler_returns(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_dispatches_loop_signal_once(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -718,7 +736,8 @@ def test_uci_async_caller_dispatches_loop_signal_once(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_keeps_signal_callback_disposition_change(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -778,7 +797,8 @@ def test_uci_async_caller_keeps_signal_callback_disposition_change(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_dispatches_loop_signal_in_captured_context(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -847,7 +867,8 @@ def test_uci_async_caller_dispatches_loop_signal_in_captured_context(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_serializes_repeated_loop_signals(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -916,7 +937,8 @@ def test_uci_async_caller_serializes_repeated_loop_signals(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_reports_loop_signal_exceptions(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -944,7 +966,8 @@ def test_uci_async_caller_reports_loop_signal_exceptions(
         previous = signal.getsignal(termination_signal)
 
         def capture_exception(
-            _loop: asyncio.AbstractEventLoop, context: dict[str, object],
+            _loop: asyncio.AbstractEventLoop,
+            context: dict[str, object],
         ) -> None:
             reported.append(context)
 
@@ -1032,7 +1055,8 @@ def test_uci_async_caller_respects_ignored_sigint(tmp_path: Path) -> None:
 )
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGHUP", "SIGTERM"])
 def test_uci_async_caller_ignores_historical_cancellation_count(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -1096,7 +1120,8 @@ def test_uci_async_caller_ignores_historical_cancellation_count(
 )
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_preserves_loop_signal_restart_policy(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     import ctypes
 
@@ -1134,6 +1159,7 @@ def test_uci_async_caller_preserves_loop_signal_restart_policy(
             assert action == "e2e4"
             read_fd, write_fd = os.pipe()
             try:
+
                 def signal_then_write() -> None:
                     time.sleep(0.1)
                     os.kill(os.getpid(), termination_signal)
@@ -1180,7 +1206,8 @@ def test_uci_async_caller_preserves_loop_signal_restart_policy(
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
 def test_uci_async_caller_respects_replacement_after_stale_loop_entry(
-    tmp_path: Path, signal_name: str,
+    tmp_path: Path,
+    signal_name: str,
 ) -> None:
     termination_signal = getattr(signal, signal_name)
     executable = tmp_path / "fake-delayed-move"
@@ -1254,7 +1281,8 @@ def test_uci_async_caller_respects_replacement_after_stale_loop_entry(
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 def test_uci_async_caller_restores_handler_when_installation_interrupted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "fake-e2e4"
     executable.write_text(
@@ -1298,3 +1326,104 @@ def test_uci_async_caller_restores_handler_when_installation_interrupted(
             signal.signal(signal.SIGINT, previous)
 
     asyncio.run(run_from_async_caller())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_uci_async_caller_keeps_forwarding_after_loop_reregistration(
+    tmp_path: Path,
+) -> None:
+    termination_signal = signal.SIGTERM
+    executable = tmp_path / "fake-delayed-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.5)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    handler_calls: list[int] = []
+    first_called = threading.Event()
+
+    async def run_from_async_caller() -> str:
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(termination_signal)
+
+        def second_handler() -> None:
+            handler_calls.append(2)
+
+        def first_handler() -> None:
+            handler_calls.append(1)
+            loop.add_signal_handler(termination_signal, second_handler)
+            first_called.set()
+
+        loop.add_signal_handler(termination_signal, first_handler)
+        try:
+            action = UciChessAgent(executable, depth=4).act(_request()).action
+            assert handler_calls == [1, 2]
+            return action
+        finally:
+            loop.remove_signal_handler(termination_signal)
+            signal.signal(termination_signal, previous)
+
+    def interrupt_twice() -> None:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(os.getpid(), termination_signal)
+        assert first_called.wait(5)
+        time.sleep(0.05)
+        os.kill(os.getpid(), termination_signal)
+
+    trigger = threading.Thread(target=interrupt_twice)
+    trigger.start()
+    try:
+        assert asyncio.run(run_from_async_caller()) == "e2e4"
+    finally:
+        trigger.join()
+    assert handler_calls == [1, 2]
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
+def test_dispatch_clears_deferred_handles_when_callback_aborts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    def abort() -> None:
+        raise KeyboardInterrupt
+
+    class _Handle:
+        _callback = staticmethod(abort)
+
+    class _Loop:
+        pass
+
+    loop = _Loop()
+    monkeypatch.setattr(chess_uci, "_loop_signal_entry", lambda _signum: (loop, _Handle()))
+    monkeypatch.setattr(
+        chess_uci,
+        "_consume_loop_signal_delivery",
+        lambda _loop, _signum: None,
+    )
+    chess_uci._deferred_loop_signals.clear()
+    chess_uci._deferred_loop_signals.append((loop, _Handle(), signal.SIGTERM))
+    chess_uci._loop_signal_dispatch_active = False
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            chess_uci._dispatch_loop_signal(signal.SIGTERM, True)
+        assert chess_uci._deferred_loop_signals == []
+        assert chess_uci._loop_signal_dispatch_active is False
+    finally:
+        chess_uci._deferred_loop_signals.clear()
+        chess_uci._loop_signal_dispatch_active = False
