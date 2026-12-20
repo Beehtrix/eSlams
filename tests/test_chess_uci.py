@@ -1506,6 +1506,7 @@ def _reset_loop_signal_state(module: object) -> None:
     module._loop_signal_dispatch_active = False
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
 def test_dispatch_suppresses_one_delivery_for_coalesced_wakeup_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1540,17 +1541,21 @@ def test_dispatch_suppresses_one_delivery_for_coalesced_wakeup_bytes(
     try:
         chess_uci._forwarded_loop_signals.update({signal.SIGHUP, signal.SIGTERM})
         assert chess_uci._dispatch_loop_signal(signal.SIGHUP, True) is True
-        assert calls == ["hup", "term"]
-        # Two wakeup bytes mean one pending Python delivery; the second TERM
-        # invocation is a real delivery and must dispatch again.
-        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
-        assert calls == ["hup", "term"]
+        # asyncio schedules one callback per wakeup byte, so both drained TERM
+        # bytes dispatch their callbacks directly.
+        assert calls == ["hup", "term", "term"]
+        # Python coalesces the pending TERM handler invocation into one
+        # delivery; that delivery is suppressed. The next TERM invocation is a
+        # real delivery and must dispatch again.
         assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
         assert calls == ["hup", "term", "term"]
+        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
+        assert calls == ["hup", "term", "term", "term"]
     finally:
         _reset_loop_signal_state(chess_uci)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
 def test_dispatch_checks_suppression_before_draining_more_wakeup_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -146,16 +146,14 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
     drained = _consume_loop_signal_delivery(loop, signum) or ()
     pending_entries: list[tuple[object, object, int]] = []
     unhandled = bytearray()
-    seen_forwarded: set[int] = set()
     for other in drained:
         if other in _forwarded_loop_signals:
-            if other in seen_forwarded:
-                # Standard signals coalesce before Python runs their handler:
-                # repeated wakeup bytes are one pending Python-level delivery.
-                continue
-            seen_forwarded.add(other)
             other_found = _loop_signal_entry(other)
             if other_found is not None and getattr(other_found[1], "_callback", None) is not None:
+                # asyncio schedules one callback per wakeup byte, so each
+                # drained byte must run its callback. Python may coalesce the
+                # pending native handler invocation for the same signal, so
+                # one suppression credit per signal covers that delivery.
                 pending_entries.append((other_found[0], other_found[1], other))
                 _suppressed_loop_deliveries.add(other)
                 continue
