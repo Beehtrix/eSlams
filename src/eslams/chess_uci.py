@@ -35,7 +35,18 @@ _loop_signal_dispatch_active: bool = False
 _deferred_loop_signals: list[tuple[object, object, int]] = []
 
 
-def _loop_signal_handle(signum: int) -> tuple[object, object] | None:
+def _is_loop_signal_dispatcher(handler: object) -> bool:
+    """Return whether a native handler is asyncio's loop signal dispatcher."""
+    if handler is None:
+        return False
+    try:
+        from asyncio import unix_events
+    except ImportError:
+        return False
+    return handler is getattr(unix_events, "_sighandler_noop", None)
+
+
+def _loop_signal_entry(signum: int) -> tuple[object, object] | None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -47,6 +58,14 @@ def _loop_signal_handle(signum: int) -> tuple[object, object] | None:
     if handle is None:
         return None
     return loop, handle
+
+
+def _loop_signal_handle(
+    signum: int, native_handler: object,
+) -> tuple[object, object] | None:
+    if not _is_loop_signal_dispatcher(native_handler):
+        return None
+    return _loop_signal_entry(signum)
 
 
 def _consume_loop_signal_delivery(loop: object, signum: int) -> None:
@@ -97,10 +116,12 @@ def _run_loop_signal_handler(loop: object, handle: object) -> None:
             raise
 
 
-def _dispatch_loop_signal(signum: int) -> bool:
+def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
     """Run the loop's signal callback directly while the loop is blocked."""
     global _loop_signal_dispatch_active
-    found = _loop_signal_handle(signum)
+    if not loop_owned:
+        return False
+    found = _loop_signal_entry(signum)
     if found is None:
         return False
     loop, handle = found
@@ -260,75 +281,82 @@ class UciChessAgent:
         installed_handlers: dict[int, object] = {}
         restartable_signals: set[int] = set()
         termination_signal: int | None = None
-        if threading.current_thread() is threading.main_thread():
-            signal_specs = [signal.SIGINT]
-            if os.name == "posix":
-                for name in ("SIGHUP", "SIGTERM"):
-                    candidate = getattr(signal, name, None)
-                    if candidate is not None:
-                        signal_specs.append(candidate)
-            for sig in signal_specs:
-                try:
-                    previous = signal.getsignal(sig)
-                except (OSError, ValueError):
-                    continue
-                if previous == signal.SIG_IGN:
-                    continue
-                if sig == signal.SIGINT:
-                    def interrupt(
-                        signum: int, frame: object, _previous: object = previous,
-                    ) -> None:
-                        if callable(_previous):
-                            try:
-                                if not _dispatch_loop_signal(signum):
-                                    _previous(signum, frame)
-                                check_cancelled()
-                                if not has_new_cancellation():
-                                    return
-                            except BaseException:
+        try:
+            if threading.current_thread() is threading.main_thread():
+                signal_specs = [signal.SIGINT]
+                if os.name == "posix":
+                    for name in ("SIGHUP", "SIGTERM"):
+                        candidate = getattr(signal, name, None)
+                        if candidate is not None:
+                            signal_specs.append(candidate)
+                for sig in signal_specs:
+                    try:
+                        previous = signal.getsignal(sig)
+                    except (OSError, ValueError):
+                        continue
+                    if previous == signal.SIG_IGN:
+                        continue
+                    loop_owned = _loop_signal_handle(sig, previous) is not None
+                    if sig == signal.SIGINT:
+                        def interrupt(
+                            signum: int, frame: object,
+                            _previous: object = previous,
+                            _loop_owned: bool = loop_owned,
+                        ) -> None:
+                            if callable(_previous):
+                                try:
+                                    if not _dispatch_loop_signal(signum, _loop_owned):
+                                        _previous(signum, frame)
+                                    check_cancelled()
+                                    if not has_new_cancellation():
+                                        return
+                                except BaseException:
+                                    stop.set()
+                                    raise
                                 stop.set()
-                                raise
+                                raise KeyboardInterrupt
                             stop.set()
                             raise KeyboardInterrupt
-                        stop.set()
-                        raise KeyboardInterrupt
-                    handler = interrupt
-                else:
-                    def terminate(
-                        signum: int, frame: object, _previous: object = previous,
-                    ) -> None:
-                        if callable(_previous):
-                            # Let a saved handler or event-loop callback run first.
-                            # A reload handler may return without requesting
-                            # cancellation, in which case the search continues.
-                            try:
-                                if not _dispatch_loop_signal(signum):
-                                    _previous(signum, frame)
-                                check_cancelled()
-                                if not has_new_cancellation():
-                                    return
-                                # Cancellation was requested; stop the engine before
-                                # the blocked future.result() waits for the deadline.
-                                raise ExecutionCancelled("execution cancelled by caller")
-                            except BaseException:
-                                stop.set()
-                                raise
-                        stop.set()
-                        raise _TerminationSignal(signum)
-                    handler = terminate
-                loop_owned = _loop_signal_handle(sig) is not None
-                try:
-                    signal.signal(sig, handler)
-                except (OSError, ValueError):
-                    continue
-                if loop_owned and hasattr(signal, "siginterrupt"):
-                    with contextlib.suppress(OSError, ValueError):
-                        signal.siginterrupt(sig, False)
-                previous_handlers[sig] = previous
-                installed_handlers[sig] = handler
-                if loop_owned:
-                    restartable_signals.add(sig)
-        try:
+                        handler = interrupt
+                    else:
+                        def terminate(
+                            signum: int, frame: object,
+                            _previous: object = previous,
+                            _loop_owned: bool = loop_owned,
+                        ) -> None:
+                            if callable(_previous):
+                                # Let a saved handler or event-loop callback run first.
+                                # A reload handler may return without requesting
+                                # cancellation, in which case the search continues.
+                                try:
+                                    if not _dispatch_loop_signal(signum, _loop_owned):
+                                        _previous(signum, frame)
+                                    check_cancelled()
+                                    if not has_new_cancellation():
+                                        return
+                                    # Cancellation was requested; stop the engine before
+                                    # the blocked future.result() waits for the deadline.
+                                    raise ExecutionCancelled("execution cancelled by caller")
+                                except BaseException:
+                                    stop.set()
+                                    raise
+                            stop.set()
+                            raise _TerminationSignal(signum)
+                        handler = terminate
+                    previous_handlers[sig] = previous
+                    installed_handlers[sig] = handler
+                    if loop_owned:
+                        restartable_signals.add(sig)
+                    try:
+                        signal.signal(sig, handler)
+                    except (OSError, ValueError):
+                        previous_handlers.pop(sig, None)
+                        installed_handlers.pop(sig, None)
+                        restartable_signals.discard(sig)
+                        continue
+                    if loop_owned and hasattr(signal, "siginterrupt"):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.siginterrupt(sig, False)
             try:
                 while not future.done():
                     try:

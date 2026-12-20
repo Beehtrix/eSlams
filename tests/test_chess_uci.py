@@ -1175,3 +1175,126 @@ def test_uci_async_caller_preserves_loop_signal_restart_policy(
     assert handler_called.is_set()
     pid = int((tmp_path / "pid").read_text())
     assert _wait_until_stopped(pid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+def test_uci_async_caller_respects_replacement_after_stale_loop_entry(
+    tmp_path: Path, signal_name: str,
+) -> None:
+    termination_signal = getattr(signal, signal_name)
+    executable = tmp_path / "fake-delayed-move"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.5)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    replacement_calls: list[int] = []
+    disposition_changed = threading.Event()
+
+    async def run_from_async_caller() -> tuple[str, str]:
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(termination_signal)
+
+        def replacement(signum: int, frame: object) -> None:
+            replacement_calls.append(signum)
+
+        def reload_handler() -> None:
+            signal.signal(termination_signal, replacement)
+            disposition_changed.set()
+
+        loop.add_signal_handler(termination_signal, reload_handler)
+        try:
+            first = UciChessAgent(executable, depth=4).act(_request()).action
+            second = UciChessAgent(executable, depth=4).act(_request()).action
+            return first, second
+        finally:
+            loop.remove_signal_handler(termination_signal)
+            signal.signal(termination_signal, previous)
+
+    def interrupt_each_action() -> None:
+        pid_path = tmp_path / "pid"
+        deadline = time.monotonic() + 5
+        while not pid_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        first_pid = pid_path.read_text()
+        os.kill(os.getpid(), termination_signal)
+        assert disposition_changed.wait(5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                current_pid = pid_path.read_text()
+            except FileNotFoundError:
+                current_pid = ""
+            if current_pid and current_pid != first_pid:
+                break
+            time.sleep(0.01)
+        os.kill(os.getpid(), termination_signal)
+
+    trigger = threading.Thread(target=interrupt_each_action)
+    trigger.start()
+    try:
+        assert asyncio.run(run_from_async_caller()) == ("e2e4", "e2e4")
+    finally:
+        trigger.join()
+    assert replacement_calls == [termination_signal]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_async_caller_restores_handler_when_installation_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = tmp_path / "fake-e2e4"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+
+    async def run_from_async_caller() -> None:
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(signal.SIGINT)
+        loop.add_signal_handler(signal.SIGINT, lambda: None)
+        loop_handler = signal.getsignal(signal.SIGINT)
+        original_siginterrupt = signal.siginterrupt
+        calls = 0
+
+        def failing_siginterrupt(signum: int, flag: bool) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise KeyboardInterrupt
+            original_siginterrupt(signum, flag)
+
+        monkeypatch.setattr(signal, "siginterrupt", failing_siginterrupt)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                UciChessAgent(executable, depth=4).act(_request())
+            assert signal.getsignal(signal.SIGINT) is loop_handler
+        finally:
+            loop.remove_signal_handler(signal.SIGINT)
+            signal.signal(signal.SIGINT, previous)
+
+    asyncio.run(run_from_async_caller())
