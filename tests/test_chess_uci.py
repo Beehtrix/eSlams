@@ -1494,3 +1494,113 @@ def test_dispatch_clears_deferred_handles_when_callback_aborts(
     finally:
         chess_uci._deferred_loop_signals.clear()
         chess_uci._loop_signal_dispatch_active = False
+
+
+def _reset_loop_signal_state(module: object) -> None:
+    module._forwarded_loop_signals.clear()
+    for name in ("_suppressed_loop_deliveries", "_drained_forwarded_signals"):
+        value = getattr(module, name, None)
+        if value is not None:
+            value.clear()
+    module._deferred_loop_signals.clear()
+    module._loop_signal_dispatch_active = False
+
+
+def test_dispatch_suppresses_one_delivery_for_coalesced_wakeup_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    calls: list[str] = []
+
+    def callback(tag: str) -> None:
+        calls.append(tag)
+
+    class _Handle:
+        def __init__(self, tag: str) -> None:
+            self._callback = staticmethod(lambda: callback(tag))
+
+    class _Loop:
+        pass
+
+    handles = {signal.SIGHUP: _Handle("hup"), signal.SIGTERM: _Handle("term")}
+    loop = _Loop()
+    monkeypatch.setattr(
+        chess_uci,
+        "_loop_signal_entry",
+        lambda signum: (loop, handles[signum]) if signum in handles else None,
+    )
+    drained = {signal.SIGHUP: [signal.SIGTERM, signal.SIGTERM]}
+    monkeypatch.setattr(
+        chess_uci,
+        "_consume_loop_signal_delivery",
+        lambda _loop, signum: drained.pop(signum, []),
+    )
+    _reset_loop_signal_state(chess_uci)
+    try:
+        chess_uci._forwarded_loop_signals.update({signal.SIGHUP, signal.SIGTERM})
+        assert chess_uci._dispatch_loop_signal(signal.SIGHUP, True) is True
+        assert calls == ["hup", "term"]
+        # Two wakeup bytes mean one pending Python delivery; the second TERM
+        # invocation is a real delivery and must dispatch again.
+        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
+        assert calls == ["hup", "term"]
+        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
+        assert calls == ["hup", "term", "term"]
+    finally:
+        _reset_loop_signal_state(chess_uci)
+
+
+def test_dispatch_checks_suppression_before_draining_more_wakeup_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    calls: list[str] = []
+    processed: list[bytes] = []
+
+    def callback(tag: str) -> None:
+        calls.append(tag)
+
+    class _Handle:
+        def __init__(self, tag: str) -> None:
+            self._callback = staticmethod(lambda: callback(tag))
+
+    class _Loop:
+        def _process_self_data(self, data: bytes) -> None:
+            processed.append(bytes(data))
+
+    handles = {
+        signal.SIGHUP: _Handle("hup"),
+        signal.SIGTERM: _Handle("term"),
+        signal.SIGUSR1: _Handle("usr1"),
+    }
+    loop = _Loop()
+    monkeypatch.setattr(
+        chess_uci,
+        "_loop_signal_entry",
+        lambda signum: (loop, handles[signum]) if signum in handles else None,
+    )
+    consumed: list[int] = []
+
+    def consume(_loop: object, signum: int) -> list[int]:
+        consumed.append(signum)
+        if signum == signal.SIGHUP:
+            return [signal.SIGTERM]
+        if signum == signal.SIGTERM:
+            return [signal.SIGUSR1]
+        return []
+
+    monkeypatch.setattr(chess_uci, "_consume_loop_signal_delivery", consume)
+    _reset_loop_signal_state(chess_uci)
+    try:
+        chess_uci._forwarded_loop_signals.update({signal.SIGHUP, signal.SIGTERM})
+        assert chess_uci._dispatch_loop_signal(signal.SIGHUP, True) is True
+        assert calls == ["hup", "term"]
+        # TERM's later delivery is suppressed without reading the USR1 byte
+        # that follows it, so the loop can still dispatch USR1 on resume.
+        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
+        assert consumed == [signal.SIGHUP]
+        assert processed == []
+    finally:
+        _reset_loop_signal_state(chess_uci)

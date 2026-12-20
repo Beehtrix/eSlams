@@ -35,7 +35,7 @@ _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
 _loop_signal_dispatch_active: bool = False
 _deferred_loop_signals: list[tuple[object, object, int]] = []
 _forwarded_loop_signals: set[int] = set()
-_drained_forwarded_signals: dict[int, int] = {}
+_suppressed_loop_deliveries: set[int] = set()
 
 
 def _is_loop_signal_dispatcher(handler: object) -> bool:
@@ -136,20 +136,28 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
     loop, handle = found
     if getattr(handle, "_callback", None) is None:
         return True
-    drained = _consume_loop_signal_delivery(loop, signum) or ()
-    if _drained_forwarded_signals.get(signum):
-        _drained_forwarded_signals[signum] -= 1
-        if _drained_forwarded_signals[signum] == 0:
-            del _drained_forwarded_signals[signum]
+    # A direct dispatch of this signal from an earlier drained wakeup byte
+    # already ran its loop callback. Consume the matching Python-level
+    # delivery here without draining further socket bytes, which may belong
+    # to signals that still need to reach the loop.
+    if signum in _suppressed_loop_deliveries:
+        _suppressed_loop_deliveries.remove(signum)
         return True
+    drained = _consume_loop_signal_delivery(loop, signum) or ()
     pending_entries: list[tuple[object, object, int]] = []
     unhandled = bytearray()
+    seen_forwarded: set[int] = set()
     for other in drained:
         if other in _forwarded_loop_signals:
+            if other in seen_forwarded:
+                # Standard signals coalesce before Python runs their handler:
+                # repeated wakeup bytes are one pending Python-level delivery.
+                continue
+            seen_forwarded.add(other)
             other_found = _loop_signal_entry(other)
             if other_found is not None and getattr(other_found[1], "_callback", None) is not None:
                 pending_entries.append((other_found[0], other_found[1], other))
-                _drained_forwarded_signals[other] = _drained_forwarded_signals.get(other, 0) + 1
+                _suppressed_loop_deliveries.add(other)
                 continue
         unhandled.append(other)
     process_data = getattr(loop, "_process_self_data", None)
@@ -466,7 +474,7 @@ class UciChessAgent:
                     with contextlib.suppress(OSError, ValueError):
                         signal.siginterrupt(sig, False)
             _forwarded_loop_signals.clear()
-            _drained_forwarded_signals.clear()
+            _suppressed_loop_deliveries.clear()
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
