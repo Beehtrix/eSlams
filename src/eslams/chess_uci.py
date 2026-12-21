@@ -392,6 +392,21 @@ def _kill_engine_process_group(transport: asyncio.SubprocessTransport) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
+def _task_cancellation_count(task: object | None) -> int:
+    """Read a task's cancellation request count, including on Python 3.10."""
+    if task is None:
+        return 0
+    cancelling = getattr(task, "cancelling", None)
+    if callable(cancelling):
+        return int(cancelling())
+    if getattr(task, "_must_cancel", False):
+        return 1
+    waiter = getattr(task, "_fut_waiter", None)
+    if waiter is not None and getattr(waiter, "cancelled", lambda: False)():
+        return 1
+    return 0
+
+
 @dataclass(frozen=True)
 class UciChessAgent:
     """Launch a fresh local engine for each turn, without a shell or provider environment."""
@@ -473,6 +488,10 @@ class UciChessAgent:
                                 frame: object,
                                 _previous: object = previous,
                             ) -> None:
+                                if callable(_previous):
+                                    _previous(signum, frame)
+                                    check_cancelled()
+                                    return
                                 _signal_engine_group(engine_group, signum)
                                 raise _TerminationSignal(signum)
 
@@ -487,7 +506,6 @@ class UciChessAgent:
                     return asyncio.run(self._play(board))
                 except _TerminationSignal as exc:
                     termination_signal = exc.signum
-                    return None
             finally:
                 _restore_signal_handlers(previous_handlers, installed_handlers, set())
                 _ENGINE_GROUP.reset(token)
@@ -497,6 +515,7 @@ class UciChessAgent:
                     getattr(signal, "SIG_DFL", None),
                 )
                 _resume_termination(termination_signal, previous)
+            return None
 
         # A synchronous library caller may already own the thread's event loop.
         # Join this worker so even a cancelled run waits for the engine to exit.
@@ -506,15 +525,10 @@ class UciChessAgent:
         stop = threading.Event()
         context = copy_context()
         caller_task = asyncio.current_task()
-        initial_cancelling = (
-            getattr(caller_task, "cancelling", lambda: 0)() if caller_task is not None else 0
-        )
+        initial_cancelling = _task_cancellation_count(caller_task)
 
         def has_new_cancellation() -> bool:
-            task = asyncio.current_task()
-            return (
-                task is not None and getattr(task, "cancelling", lambda: 0)() > initial_cancelling
-            )
+            return _task_cancellation_count(asyncio.current_task()) > initial_cancelling
 
         def run_play() -> chess.Move | None:
             token = _CALLER_STOP.set(stop)

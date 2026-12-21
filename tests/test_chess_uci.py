@@ -616,6 +616,70 @@ def test_uci_async_caller_stops_when_loop_handler_cancels_task(tmp_path: Path) -
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_no_loop_sync_caller_preserves_search_when_saved_handler_returns(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-search"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(0.4)\n"
+        "        print('bestmove e2e4', flush=True)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import pathlib, signal, sys\n"
+        "import chess\n"
+        "from pathlib import Path\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.deadlines import action_deadline\n"
+        "def reload_handler(signum, frame):\n"
+        "    pathlib.Path('hup').write_text('1')\n"
+        "signal.signal(signal.SIGHUP, reload_handler)\n"
+        "with action_deadline(30_000):\n"
+        "    move = UciChessAgent(Path(sys.argv[1]), depth=4)._play_sync(chess.Board())\n"
+        "print(move.uci(), flush=True)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.Popen(
+        [sys.executable, str(caller), str(engine)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            assert process.poll() is None
+            time.sleep(0.01)
+        pid = int((tmp_path / "pid").read_text())
+        os.kill(process.pid, signal.SIGHUP)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, stderr
+        assert (tmp_path / "hup").read_text() == "1"
+        assert stdout.strip() == "e2e4"
+        assert _wait_until_stopped(pid)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGHUP", "SIGTERM"])
 def test_uci_async_caller_preserves_search_when_saved_handler_returns(
     tmp_path: Path,
