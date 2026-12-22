@@ -2215,6 +2215,73 @@ def test_uci_startup_deadline_reaps_engine_before_transport_cleanup(
     assert _wait_until_stopped(pid)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipe and signal checks")
+def test_read_supervisor_child_pid_keeps_buffered_second_record() -> None:
+    import eslams.chess_uci as chess_uci
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"111\n222\n")
+        os.close(write_fd)
+        write_fd = -1
+        assert chess_uci._read_supervisor_child_pid(read_fd) == 222
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+        os.close(read_fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and script checks")
+def test_uci_cleanup_reaps_engine_when_caller_blocks_sigterm(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-e2e4"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        print('bestmove e2e4', flush=True)\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import signal, sys\n"
+        "from pathlib import Path\n"
+        "import chess\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.deadlines import action_deadline\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+        "with action_deadline(10_000):\n"
+        "    move = UciChessAgent(Path(sys.argv[1]), depth=4)._play_sync(chess.Board())\n"
+        "print(move.uci(), flush=True)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.run(
+        [sys.executable, str(caller), str(engine)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    assert process.stdout.strip() == "e2e4", process.stdout + process.stderr
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="subreaper check runs on Linux CI")
 def test_uci_search_cleanup_leaves_no_zombie_under_subreaper(tmp_path: Path) -> None:
     engine = tmp_path / "fake-e2e4"

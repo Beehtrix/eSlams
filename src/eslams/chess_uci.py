@@ -60,6 +60,10 @@ import os, select, signal, subprocess, sys
 executable = sys.argv[1]
 watch_fd = int(sys.argv[2])
 pid_fd = int(sys.argv[3])
+try:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+except (AttributeError, OSError):
+    pass
 stopping = False
 def request_stop(signum, frame):
     global stopping
@@ -122,38 +126,48 @@ while True:
 
 
 
-def _read_pid_line(fd: int, deadline: float) -> int | None:
+def _read_pid_lines(fd: int, count: int, deadline: float) -> list[int]:
     data = bytearray()
-    while True:
+    pids: list[int] = []
+    while len(pids) < count:
+        while b"\n" in data and len(pids) < count:
+            line, _, rest = data.partition(b"\n")
+            data[:] = rest
+            try:
+                pids.append(int(bytes(line)))
+            except ValueError:
+                return []
+        if len(pids) >= count:
+            break
         wait = deadline - time.monotonic()
         if wait <= 0:
-            return None
+            break
         try:
             ready, _, _ = select.select([fd], [], [], wait)
         except (OSError, ValueError):
-            return None
+            break
         if not ready:
-            return None
+            break
         try:
             chunk = os.read(fd, 64)
         except OSError:
-            return None
-        if not chunk:
-            return None
-        data.extend(chunk)
-        if b"\n" in data:
             break
-    try:
-        return int(bytes(data).split(b"\n", 1)[0])
-    except ValueError:
-        return None
+        if not chunk:
+            break
+        data.extend(chunk)
+    return pids
+
+
+def _read_pid_line(fd: int, deadline: float) -> int | None:
+    pids = _read_pid_lines(fd, 1, deadline)
+    return pids[0] if pids else None
 
 
 def _read_supervisor_child_pid(fd: int) -> int | None:
     """Read the engine process-group id sent by the POSIX supervisor."""
     deadline = time.monotonic() + 1.0
-    _supervisor_pid = _read_pid_line(fd, deadline)
-    return _read_pid_line(fd, deadline)
+    pids = _read_pid_lines(fd, 2, deadline)
+    return pids[1] if len(pids) >= 2 else None
 
 
 def _wait_for_supervisor_exit(pid: int, timeout: float) -> bool:
