@@ -440,6 +440,73 @@ def test_uci_caller_termination_signal_stops_engine(
             process.stderr.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_no_loop_callback_termination_signal_stops_engine(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-hang"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import asyncio, os, signal, sys\n"
+        "from pathlib import Path\n"
+        "import chess\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.deadlines import action_deadline\n"
+        "original_play = UciChessAgent._play\n"
+        "async def wrapped_play(self, board):\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    async def trigger():\n"
+        "        pid_file = Path(sys.argv[2]) / 'pid'\n"
+        "        while not pid_file.exists():\n"
+        "            await asyncio.sleep(0.01)\n"
+        "        loop.call_soon(os.kill, os.getpid(), signal.SIGTERM)\n"
+        "    trigger_task = asyncio.create_task(trigger())\n"
+        "    try:\n"
+        "        return await original_play(self, board)\n"
+        "    finally:\n"
+        "        trigger_task.cancel()\n"
+        "UciChessAgent._play = wrapped_play\n"
+        "with action_deadline(30_000):\n"
+        "    UciChessAgent(Path(sys.argv[1]), depth=4)._play_sync(chess.Board())\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.Popen(
+        [sys.executable, str(caller), str(engine), str(tmp_path)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        process.wait(timeout=5)
+        assert process.returncode == -signal.SIGTERM
+        pid = int((tmp_path / "pid").read_text())
+        assert _wait_until_stopped(pid)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stderr is not None:
+            process.stderr.close()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="parent-death cleanup runs on Linux CI")
 def test_uci_worker_thread_termination_signal_stops_engine(tmp_path: Path) -> None:
     engine = tmp_path / "fake-hang"
@@ -1901,6 +1968,49 @@ def test_job_control_preserves_disposition_change_from_saved_tstp_handler(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_job_control_preserves_loop_restart_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    async def probe() -> None:
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGCONT, lambda: None)
+        try:
+            calls: list[tuple[int, bool]] = []
+            original_siginterrupt = signal.siginterrupt
+
+            def record_siginterrupt(signum: int, flag: bool) -> None:
+                calls.append((signum, flag))
+                original_siginterrupt(signum, flag)
+
+            monkeypatch.setattr(signal, "siginterrupt", record_siginterrupt)
+            state = chess_uci._EngineGroupState()
+            previous_handlers: dict[int, object] = {}
+            installed_handlers: dict[int, object] = {}
+            restartable_signals: set[int] = set()
+            chess_uci._install_job_control_handlers(
+                state,
+                previous_handlers,
+                installed_handlers,
+                restartable_signals,
+            )
+            assert signal.SIGCONT in restartable_signals
+            assert (signal.SIGCONT, False) in calls
+            calls.clear()
+            chess_uci._restore_signal_handlers(
+                previous_handlers,
+                installed_handlers,
+                restartable_signals,
+            )
+            assert (signal.SIGCONT, False) in calls
+        finally:
+            loop.remove_signal_handler(signal.SIGCONT)
+
+    asyncio.run(probe())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
 def test_dispatch_rearms_forwarding_for_each_drained_signal_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2084,10 +2194,11 @@ def test_uci_startup_deadline_reaps_engine_before_transport_cleanup(
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            # Emulate pipe cleanup that waits for the engine's stdout to close.
+            # Cancellation cleanup closes the transport before waiting; this
+            # SIGKILLs the supervisor unless it already handled pipe EOF.
+            transport.close()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(protocol.returncode, timeout=5)
-            transport.close()
             raise
         return transport, protocol
 

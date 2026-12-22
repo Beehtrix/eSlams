@@ -65,6 +65,10 @@ def request_stop(signum, frame):
     global stopping
     stopping = True
 signal.signal(signal.SIGTERM, request_stop)
+try:
+    os.write(pid_fd, (str(os.getpid()) + "\n").encode())
+except OSError:
+    pass
 if sys.version_info >= (3, 11):
     child = subprocess.Popen([executable], process_group=0)
 else:
@@ -118,10 +122,8 @@ while True:
 
 
 
-def _read_supervisor_child_pid(fd: int) -> int | None:
-    """Read the engine process-group id sent by the POSIX supervisor."""
+def _read_pid_line(fd: int, deadline: float) -> int | None:
     data = bytearray()
-    deadline = time.monotonic() + 1.0
     while True:
         wait = deadline - time.monotonic()
         if wait <= 0:
@@ -147,6 +149,34 @@ def _read_supervisor_child_pid(fd: int) -> int | None:
         return None
 
 
+def _read_supervisor_child_pid(fd: int) -> int | None:
+    """Read the engine process-group id sent by the POSIX supervisor."""
+    deadline = time.monotonic() + 1.0
+    _supervisor_pid = _read_pid_line(fd, deadline)
+    return _read_pid_line(fd, deadline)
+
+
+def _wait_for_supervisor_exit(pid: int, timeout: float) -> bool:
+    """Wait until the supervisor has killed and reaped its engine and exited."""
+    if not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+        time.sleep(min(0.05, timeout))
+        return False
+    deadline = time.monotonic() + timeout
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    while True:
+        try:
+            info = os.waitid(os.P_PID, pid, flags)
+        except ChildProcessError:
+            return True
+        except OSError:
+            return False
+        if info is not None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
 def _signal_engine_group(state: _EngineGroupState | None, signum: int) -> None:
     if os.name != "posix" or state is None:
         return
@@ -161,6 +191,7 @@ def _install_job_control_handlers(
     engine_group: _EngineGroupState,
     previous_handlers: dict[int, object],
     installed_handlers: dict[int, object],
+    restartable_signals: set[int] | None = None,
 ) -> None:
     """Forward terminal stop/continue signals to the engine process group.
 
@@ -243,12 +274,19 @@ def _install_job_control_handlers(
             handler = resume
         previous_handlers[sig] = previous
         installed_handlers[sig] = handler
+        loop_owned = _loop_signal_handle(sig, previous) is not None
         try:
             signal.signal(sig, handler)
         except (OSError, ValueError):
             previous_handlers.pop(sig, None)
             installed_handlers.pop(sig, None)
             continue
+        if loop_owned:
+            if restartable_signals is not None:
+                restartable_signals.add(sig)
+            if hasattr(signal, "siginterrupt"):
+                with contextlib.suppress(OSError, ValueError):
+                    signal.siginterrupt(sig, False)
 
 
 def _restore_signal_handlers(
@@ -448,8 +486,13 @@ class _CallerInterrupted(Exception):
     """The synchronous caller that owns this action was interrupted."""
 
 
-class _TerminationSignal(BaseException):
-    """A POSIX termination signal interrupted the synchronous caller."""
+class _TerminationSignal(KeyboardInterrupt):
+    """A POSIX termination signal interrupted the synchronous caller.
+
+    asyncio.Handle._run re-raises KeyboardInterrupt instead of logging and
+    discarding it, so a signal delivered during a non-task callback still
+    reaches the outer cleanup path and the saved disposition.
+    """
 
     def __init__(self, signum: int) -> None:
         super().__init__(signum)
@@ -570,6 +613,7 @@ class UciChessAgent:
         except RuntimeError:
             previous_handlers: dict[int, object] = {}
             installed_handlers: dict[int, object] = {}
+            restartable_signals: set[int] = set()
             termination_signal: int | None = None
             token = _ENGINE_GROUP.set(engine_group)
             try:
@@ -578,6 +622,7 @@ class UciChessAgent:
                         engine_group,
                         previous_handlers,
                         installed_handlers,
+                        restartable_signals,
                     )
                     if os.name == "posix":
                         for name in ("SIGHUP", "SIGTERM", "SIGQUIT"):
@@ -616,7 +661,11 @@ class UciChessAgent:
                 except _TerminationSignal as exc:
                     termination_signal = exc.signum
             finally:
-                _restore_signal_handlers(previous_handlers, installed_handlers, set())
+                _restore_signal_handlers(
+                    previous_handlers,
+                    installed_handlers,
+                    restartable_signals,
+                )
                 _ENGINE_GROUP.reset(token)
             if termination_signal is not None:
                 previous = previous_handlers.get(
@@ -756,6 +805,7 @@ class UciChessAgent:
                     engine_group,
                     previous_handlers,
                     installed_handlers,
+                    restartable_signals,
                 )
             try:
                 while not future.done():
@@ -854,13 +904,23 @@ class UciChessAgent:
                         await popen_task
                     raise
                 if not done:
-                    # Close the watch pipe before cancelling transport startup:
-                    # the supervisor kills and reaps the engine group, so pipe
-                    # cleanup cannot wait for a still-running engine.
+                    # Close the watch pipe, then let the supervisor kill and
+                    # reap the engine group before cancelling transport startup.
+                    # Cancelling first runs transport.close(), which can SIGKILL
+                    # the supervisor before it handles the pipe EOF, leaving the
+                    # detached engine holding its stdout open.
+                    supervisor_pid: int | None = None
                     if death_write_fd is not None:
+                        if pid_read_fd is not None:
+                            supervisor_pid = _read_pid_line(
+                                pid_read_fd,
+                                time.monotonic() + 0.25,
+                            )
                         with contextlib.suppress(OSError):
                             os.close(death_write_fd)
                         death_write_fd = None
+                    if supervisor_pid is not None and os.name == "posix":
+                        _wait_for_supervisor_exit(supervisor_pid, 2.0)
                     popen_task.cancel()
                     with contextlib.suppress(BaseException):
                         await popen_task
