@@ -7,6 +7,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -35,6 +36,7 @@ _CALLER_STOP: ContextVar[threading.Event | None] = ContextVar(
 _loop_signal_dispatch_active: bool = False
 _deferred_loop_signals: list[tuple[object, object, int]] = []
 _forwarded_loop_signals: set[int] = set()
+_loop_installed_handlers: dict[int, object] = {}
 _suppressed_loop_deliveries: set[int] = set()
 
 
@@ -49,6 +51,25 @@ _ENGINE_GROUP: ContextVar[_EngineGroupState | None] = ContextVar(
     "eslams_uci_engine_group",
     default=None,
 )
+
+
+def _set_parent_death_signal() -> None:
+    """Ask the Linux kernel to kill the engine group when this process dies.
+
+    Worker-thread calls cannot install Python signal handlers (the main thread
+    keeps the default termination dispositions), so a job-control SIGTERM or
+    SIGHUP ends Python before ``_play`` can clean up. On Linux, PR_SET_PDEATHSIG
+    makes the kernel kill the child when its parent dies, which closes that gap.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
 
 
 def _signal_engine_group(state: _EngineGroupState | None, signum: int) -> None:
@@ -101,15 +122,20 @@ def _install_job_control_handlers(
                     try:
                         _previous(signum, frame)
                     finally:
-                        with contextlib.suppress(OSError, ValueError):
-                            signal.signal(signum, suspend)
-                        # This runs when the saved handler returns, which happens
-                        # without suspension when the handler does not stop the
-                        # caller. Resume the engine unless the caller stayed
-                        # stopped (in that case SIGCONT forwarding handles it).
-                        resume_signal = getattr(signal, "SIGCONT", None)
-                        if resume_signal is not None:
-                            _signal_engine_group(engine_group, resume_signal)
+                        try:
+                            still_owned = signal.getsignal(signum) is suspend
+                        except (OSError, ValueError):
+                            still_owned = False
+                        if still_owned:
+                            with contextlib.suppress(OSError, ValueError):
+                                signal.signal(signum, suspend)
+                            # This runs when the saved handler returns, which happens
+                            # without suspension when the handler does not stop the
+                            # caller. Resume the engine unless the caller stayed
+                            # stopped (in that case SIGCONT forwarding handles it).
+                            resume_signal = getattr(signal, "SIGCONT", None)
+                            if resume_signal is not None:
+                                _signal_engine_group(engine_group, resume_signal)
                     return
                 try:
                     # Restore the default stop so this process really suspends,
@@ -300,8 +326,13 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
         _run_loop_signal_handler(loop, handle)
         _deferred_loop_signals.extend(pending_entries)
         while _deferred_loop_signals:
-            pending_loop, pending_handle, _ = _deferred_loop_signals.pop(0)
+            pending_loop, pending_handle, pending_signum = _deferred_loop_signals.pop(0)
             _run_loop_signal_handler(pending_loop, pending_handle)
+            _keep_loop_signal_forwarding(
+                pending_signum,
+                _loop_installed_handlers.get(pending_signum),
+                pending_signum in _forwarded_loop_signals,
+            )
     finally:
         _deferred_loop_signals.clear()
         _loop_signal_dispatch_active = False
@@ -471,7 +502,7 @@ class UciChessAgent:
                         installed_handlers,
                     )
                     if os.name == "posix":
-                        for name in ("SIGHUP", "SIGTERM"):
+                        for name in ("SIGHUP", "SIGTERM", "SIGQUIT"):
                             candidate = getattr(signal, name, None)
                             if candidate is None:
                                 continue
@@ -549,7 +580,7 @@ class UciChessAgent:
             if threading.current_thread() is threading.main_thread():
                 signal_specs = [signal.SIGINT]
                 if os.name == "posix":
-                    for name in ("SIGHUP", "SIGTERM"):
+                    for name in ("SIGHUP", "SIGTERM", "SIGQUIT"):
                         candidate = getattr(signal, name, None)
                         if candidate is not None:
                             signal_specs.append(candidate)
@@ -635,9 +666,11 @@ class UciChessAgent:
                         previous_handlers.pop(sig, None)
                         installed_handlers.pop(sig, None)
                         restartable_signals.discard(sig)
+                        _loop_installed_handlers.pop(sig, None)
                         continue
                     if loop_owned:
                         _forwarded_loop_signals.add(sig)
+                        _loop_installed_handlers[sig] = handler
                     if loop_owned and hasattr(signal, "siginterrupt"):
                         with contextlib.suppress(OSError, ValueError):
                             signal.siginterrupt(sig, False)
@@ -673,6 +706,7 @@ class UciChessAgent:
             # another thread must not clear the active caller's bookkeeping.
             if installed_handlers:
                 _forwarded_loop_signals.clear()
+                _loop_installed_handlers.clear()
                 _suppressed_loop_deliveries.clear()
             executor.shutdown(wait=True)
         if termination_signal is not None:
@@ -693,6 +727,7 @@ class UciChessAgent:
             raise _CallerInterrupted("UCI engine action interrupted by caller")
         # Windows process creation requires SYSTEMROOT on some hosts.
         env = {key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ}
+        preexec_fn = _set_parent_death_signal if sys.platform == "linux" else None
         transport, engine = await asyncio.wait_for(
             chess.engine.UciProtocol.popen(
                 [str(self.executable)],
@@ -700,6 +735,7 @@ class UciChessAgent:
                 cwd=self.executable.parent,
                 stderr=subprocess.DEVNULL,
                 setpgrp=True,
+                preexec_fn=preexec_fn,
             ),
             timeout=remaining_seconds(deadline),
         )

@@ -374,7 +374,7 @@ def test_uci_async_caller_respects_custom_sigint_handler(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_caller_termination_signal_stops_engine(
     tmp_path: Path,
     signal_name: str,
@@ -431,6 +431,72 @@ def test_uci_caller_termination_signal_stops_engine(
         os.kill(process.pid, termination_signal)
         process.wait(timeout=5)
         assert process.returncode == -termination_signal
+        assert _wait_until_stopped(pid)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stderr is not None:
+            process.stderr.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_worker_thread_termination_signal_stops_engine(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-hang"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('id name fixture')\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import asyncio, sys, threading\n"
+        "import chess\n"
+        "from pathlib import Path\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.deadlines import action_deadline\n"
+        "def worker():\n"
+        "    async def main():\n"
+        "        with action_deadline(30_000):\n"
+        "            UciChessAgent(Path(sys.argv[1]), depth=4)._play_sync(chess.Board())\n"
+        "    asyncio.run(main())\n"
+        "thread = threading.Thread(target=worker)\n"
+        "thread.start()\n"
+        "thread.join()\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.Popen(
+        [sys.executable, str(caller), str(engine)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            assert process.poll() is None
+            time.sleep(0.01)
+        pid = int((tmp_path / "pid").read_text())
+        # The worker thread cannot install Python handlers; the kernel must
+        # kill the engine when the default SIGTERM ends the caller process.
+        os.kill(process.pid, signal.SIGTERM)
+        process.wait(timeout=5)
+        assert process.returncode == -signal.SIGTERM
         assert _wait_until_stopped(pid)
     finally:
         if process.poll() is None:
@@ -504,7 +570,7 @@ def test_uci_async_caller_respects_returning_custom_sigterm_handler(tmp_path: Pa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_stops_when_saved_handler_cancels_task(
     tmp_path: Path,
     signal_name: str,
@@ -736,7 +802,7 @@ def test_uci_async_caller_preserves_search_when_saved_handler_returns(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_dispatches_loop_signal_once(
     tmp_path: Path,
     signal_name: str,
@@ -865,7 +931,7 @@ def test_uci_async_caller_dispatches_overlapping_loop_signals_once(tmp_path: Pat
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_keeps_signal_callback_disposition_change(
     tmp_path: Path,
     signal_name: str,
@@ -926,7 +992,7 @@ def test_uci_async_caller_keeps_signal_callback_disposition_change(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_dispatches_loop_signal_in_captured_context(
     tmp_path: Path,
     signal_name: str,
@@ -996,7 +1062,7 @@ def test_uci_async_caller_dispatches_loop_signal_in_captured_context(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_serializes_repeated_loop_signals(
     tmp_path: Path,
     signal_name: str,
@@ -1066,7 +1132,7 @@ def test_uci_async_caller_serializes_repeated_loop_signals(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_reports_loop_signal_exceptions(
     tmp_path: Path,
     signal_name: str,
@@ -1249,7 +1315,7 @@ def test_uci_async_caller_ignores_historical_cancellation_count(
     os.name != "posix" or not hasattr(signal, "siginterrupt"),
     reason="requires POSIX signals and siginterrupt",
 )
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_preserves_loop_signal_restart_policy(
     tmp_path: Path,
     signal_name: str,
@@ -1335,7 +1401,7 @@ def test_uci_async_caller_preserves_loop_signal_restart_policy(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM"])
+@pytest.mark.parametrize("signal_name", ["SIGHUP", "SIGTERM", "SIGQUIT"])
 def test_uci_async_caller_respects_replacement_after_stale_loop_entry(
     tmp_path: Path,
     signal_name: str,
@@ -1567,6 +1633,7 @@ def _reset_loop_signal_state(module: object) -> None:
         if value is not None:
             value.clear()
     module._deferred_loop_signals.clear()
+    module._loop_installed_handlers.clear()
     module._loop_signal_dispatch_active = False
 
 
@@ -1777,7 +1844,9 @@ def test_job_control_resumes_engine_after_non_suspending_tstp_handler(
     previous = {signal.SIGTSTP: previous_handler, signal.SIGCONT: signal.SIG_DFL}
     installed: dict[int, object] = {}
     calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(chess_uci.signal, "getsignal", lambda sig: previous[sig])
+    monkeypatch.setattr(
+        chess_uci.signal, "getsignal", lambda sig: installed.get(sig, previous[sig])
+    )
     monkeypatch.setattr(
         chess_uci.signal,
         "signal",
@@ -1793,6 +1862,89 @@ def test_job_control_resumes_engine_after_non_suspending_tstp_handler(
     assert handled == [signal.SIGTSTP]
     assert (4322, signal.SIGTSTP) in calls
     assert calls[-1] == (4322, signal.SIGCONT)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_job_control_preserves_disposition_change_from_saved_tstp_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    state = chess_uci._EngineGroupState()
+    state.pid = 4323
+    installed: dict[int, object] = {}
+    calls: list[tuple[int, int]] = []
+
+    def previous_handler(signum: int, frame: object) -> None:
+        chess_uci.signal.signal(signum, chess_uci.signal.SIG_IGN)
+
+    previous = {signal.SIGTSTP: previous_handler, signal.SIGCONT: signal.SIG_DFL}
+    monkeypatch.setattr(
+        chess_uci.signal, "getsignal", lambda sig: installed.get(sig, previous[sig])
+    )
+    monkeypatch.setattr(
+        chess_uci.signal,
+        "signal",
+        lambda sig, handler: installed.__setitem__(sig, handler),
+    )
+    monkeypatch.setattr(chess_uci.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    previous_handlers: dict[int, object] = {}
+    installed_handlers: dict[int, object] = {}
+    chess_uci._install_job_control_handlers(state, previous_handlers, installed_handlers)
+    handler = installed_handlers[signal.SIGTSTP]
+    assert callable(handler)
+    handler(signal.SIGTSTP, None)
+    assert installed[signal.SIGTSTP] == signal.SIG_IGN
+    assert calls == [(4323, signal.SIGTSTP)]
+    chess_uci._restore_signal_handlers(previous_handlers, installed_handlers, set())
+    assert installed[signal.SIGTSTP] == signal.SIG_IGN
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_dispatch_rearms_forwarding_for_each_drained_signal_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    calls: list[str] = []
+
+    class _Handle:
+        def __init__(self, tag: str) -> None:
+            self._callback = staticmethod(lambda: calls.append(tag))
+
+    class _Loop:
+        pass
+
+    handles = {signal.SIGHUP: _Handle("hup"), signal.SIGTERM: _Handle("term")}
+    loop = _Loop()
+    monkeypatch.setattr(
+        chess_uci,
+        "_loop_signal_entry",
+        lambda signum: (loop, handles[signum]) if signum in handles else None,
+    )
+    drained = {signal.SIGHUP: [signal.SIGTERM]}
+    monkeypatch.setattr(
+        chess_uci,
+        "_consume_loop_signal_delivery",
+        lambda _loop, signum: drained.pop(signum, []),
+    )
+    rearmed: list[tuple[int, object, bool]] = []
+    monkeypatch.setattr(
+        chess_uci,
+        "_keep_loop_signal_forwarding",
+        lambda signum, installed, loop_owned: rearmed.append((signum, installed, loop_owned)),
+    )
+    term_handler = object()
+    _reset_loop_signal_state(chess_uci)
+    try:
+        chess_uci._forwarded_loop_signals.update({signal.SIGHUP, signal.SIGTERM})
+        chess_uci._loop_installed_handlers[signal.SIGTERM] = term_handler
+        assert chess_uci._dispatch_loop_signal(signal.SIGHUP, True) is True
+        assert calls == ["hup", "term"]
+        assert rearmed == [(signal.SIGTERM, term_handler, True)]
+    finally:
+        _reset_loop_signal_state(chess_uci)
+        chess_uci._loop_installed_handlers.clear()
 
 
 @pytest.mark.skipif(
