@@ -53,23 +53,37 @@ _ENGINE_GROUP: ContextVar[_EngineGroupState | None] = ContextVar(
 )
 
 
-def _set_parent_death_signal() -> None:
-    """Ask the Linux kernel to kill the engine group when this process dies.
-
-    Worker-thread calls cannot install Python signal handlers (the main thread
-    keeps the default termination dispositions), so a job-control SIGTERM or
-    SIGHUP ends Python before ``_play`` can clean up. On Linux, PR_SET_PDEATHSIG
-    makes the kernel kill the child when its parent dies, which closes that gap.
-    """
-    if sys.platform != "linux":
-        return
+_POSIX_SUPERVISOR = r"""
+import os, select, signal, subprocess, sys
+executable = sys.argv[1]
+watch_fd = int(sys.argv[2])
+child = subprocess.Popen([executable])
+while True:
     try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-    except Exception:
-        pass
+        pid, status = os.waitpid(child.pid, os.WNOHANG)
+    except ChildProcessError:
+        os._exit(1)
+    if pid:
+        if os.WIFEXITED(status):
+            os._exit(os.WEXITSTATUS(status))
+        signum = os.WTERMSIG(status)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        os._exit(128 + signum)
+    try:
+        ready, _, _ = select.select([watch_fd], [], [], 0.05)
+    except InterruptedError:
+        continue
+    if not ready:
+        continue
+    try:
+        data = os.read(watch_fd, 1)
+    except OSError:
+        data = b""
+    if not data:
+        os.killpg(0, signal.SIGKILL)
+        os._exit(1)
+"""
 
 
 def _signal_engine_group(state: _EngineGroupState | None, signum: int) -> None:
@@ -129,13 +143,14 @@ def _install_job_control_handlers(
                         if still_owned:
                             with contextlib.suppress(OSError, ValueError):
                                 signal.signal(signum, suspend)
-                            # This runs when the saved handler returns, which happens
-                            # without suspension when the handler does not stop the
-                            # caller. Resume the engine unless the caller stayed
-                            # stopped (in that case SIGCONT forwarding handles it).
-                            resume_signal = getattr(signal, "SIGCONT", None)
-                            if resume_signal is not None:
-                                _signal_engine_group(engine_group, resume_signal)
+                        # This runs when the saved handler returns, which happens
+                        # without suspension when the handler does not stop the
+                        # caller (even if it also changes the disposition). Resume
+                        # the engine unless the caller stayed stopped (in that
+                        # case SIGCONT forwarding handles it).
+                        resume_signal = getattr(signal, "SIGCONT", None)
+                        if resume_signal is not None:
+                            _signal_engine_group(engine_group, resume_signal)
                     return
                 try:
                     # Restore the default stop so this process really suspends,
@@ -727,18 +742,45 @@ class UciChessAgent:
             raise _CallerInterrupted("UCI engine action interrupted by caller")
         # Windows process creation requires SYSTEMROOT on some hosts.
         env = {key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ}
-        preexec_fn = _set_parent_death_signal if sys.platform == "linux" else None
-        transport, engine = await asyncio.wait_for(
-            chess.engine.UciProtocol.popen(
-                [str(self.executable)],
-                env=env,
-                cwd=self.executable.parent,
-                stderr=subprocess.DEVNULL,
-                setpgrp=True,
-                preexec_fn=preexec_fn,
-            ),
-            timeout=remaining_seconds(deadline),
-        )
+        command = [str(self.executable)]
+        popen_kwargs: dict[str, object] = {
+            "env": env,
+            "cwd": self.executable.parent,
+            "stderr": subprocess.DEVNULL,
+            "setpgrp": True,
+        }
+        death_write_fd: int | None = None
+        death_read_fd: int | None = None
+        if os.name == "posix":
+            # A supervisor owns the engine process group and watches a pipe
+            # held by this process. When this process dies (for example from
+            # SIGTERM in a worker thread, where Python handlers cannot run),
+            # the pipe closes and the supervisor kills the whole group,
+            # including engine descendants started by a non-exec wrapper.
+            death_read_fd, death_write_fd = os.pipe()
+            command = [
+                sys.executable,
+                "-c",
+                _POSIX_SUPERVISOR,
+                str(self.executable),
+                str(death_read_fd),
+            ]
+            popen_kwargs["pass_fds"] = (death_read_fd,)
+        try:
+            try:
+                transport, engine = await asyncio.wait_for(
+                    chess.engine.UciProtocol.popen(command, **popen_kwargs),
+                    timeout=remaining_seconds(deadline),
+                )
+            except BaseException:
+                if death_write_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(death_write_fd)
+                raise
+        finally:
+            if death_read_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(death_read_fd)
         group_state = _ENGINE_GROUP.get()
         if group_state is not None:
             process = transport.get_extra_info("subprocess")
@@ -776,6 +818,9 @@ class UciChessAgent:
                     await asyncio.gather(search, return_exceptions=True)
                     if group_state is not None:
                         group_state.pid = None
+                    if death_write_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(death_write_fd)
 
     async def _search(
         self,

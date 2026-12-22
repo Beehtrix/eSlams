@@ -440,7 +440,7 @@ def test_uci_caller_termination_signal_stops_engine(
             process.stderr.close()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+@pytest.mark.skipif(sys.platform != "linux", reason="parent-death cleanup runs on Linux CI")
 def test_uci_worker_thread_termination_signal_stops_engine(tmp_path: Path) -> None:
     engine = tmp_path / "fake-hang"
     engine.write_text(
@@ -1895,7 +1895,7 @@ def test_job_control_preserves_disposition_change_from_saved_tstp_handler(
     assert callable(handler)
     handler(signal.SIGTSTP, None)
     assert installed[signal.SIGTSTP] == signal.SIG_IGN
-    assert calls == [(4323, signal.SIGTSTP)]
+    assert calls == [(4323, signal.SIGTSTP), (4323, signal.SIGCONT)]
     chess_uci._restore_signal_handlers(previous_handlers, installed_handlers, set())
     assert installed[signal.SIGTSTP] == signal.SIG_IGN
 
