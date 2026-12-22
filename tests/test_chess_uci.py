@@ -2058,3 +2058,103 @@ def test_uci_posix_job_control_suspends_and_resumes_engine(tmp_path: Path) -> No
                 os.killpg(engine_pid, signal.SIGKILL)
         if process.stderr is not None:
             process.stderr.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
+def test_uci_startup_deadline_reaps_engine_before_transport_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = tmp_path / "slow-start"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    original_popen = chess.engine.UciProtocol.popen
+
+    async def delayed_popen(*args: object, **kwargs: object):
+        transport, protocol = await original_popen(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            # Emulate pipe cleanup that waits for the engine's stdout to close.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(protocol.returncode, timeout=5)
+            transport.close()
+            raise
+        return transport, protocol
+
+    monkeypatch.setattr(
+        chess.engine.UciProtocol,
+        "popen",
+        staticmethod(delayed_popen),
+    )
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="action deadline"):
+        UciChessAgent(executable, depth=4).act(_request(budget=400))
+    assert time.monotonic() - started < 3
+    pid = int((tmp_path / "pid").read_text())
+    assert _wait_until_stopped(pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="subreaper check runs on Linux CI")
+def test_uci_search_cleanup_leaves_no_zombie_under_subreaper(tmp_path: Path) -> None:
+    engine = tmp_path / "fake-e2e4"
+    engine.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'uci':\n"
+        "        print('uciok', flush=True)\n"
+        "    elif line == 'isready':\n"
+        "        print('readyok', flush=True)\n"
+        "    elif line.startswith('go'):\n"
+        "        pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "        print('bestmove e2e4', flush=True)\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o700)
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import asyncio, ctypes, os, sys\n"
+        "from pathlib import Path\n"
+        "import chess\n"
+        "from eslams import UciChessAgent\n"
+        "from eslams.deadlines import action_deadline\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+        "async def main():\n"
+        "    with action_deadline(10_000):\n"
+        "        UciChessAgent(Path(sys.argv[1]), depth=4)._play_sync(chess.Board())\n"
+        "asyncio.run(main())\n"
+        "try:\n"
+        "    pid, _ = os.waitpid(-1, os.WNOHANG)\n"
+        "except ChildProcessError:\n"
+        "    print('clean', flush=True)\n"
+        "else:\n"
+        "    print(f'zombie:{pid}', flush=True)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.run(
+        [sys.executable, str(caller), str(engine)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    assert process.stdout.strip() == "clean", process.stdout + process.stderr

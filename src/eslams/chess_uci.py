@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import select
 import signal
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import ContextVar, copy_context
@@ -57,7 +59,33 @@ _POSIX_SUPERVISOR = r"""
 import os, select, signal, subprocess, sys
 executable = sys.argv[1]
 watch_fd = int(sys.argv[2])
-child = subprocess.Popen([executable])
+pid_fd = int(sys.argv[3])
+stopping = False
+def request_stop(signum, frame):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGTERM, request_stop)
+if sys.version_info >= (3, 11):
+    child = subprocess.Popen([executable], process_group=0)
+else:
+    child = subprocess.Popen([executable], preexec_fn=os.setpgrp)
+try:
+    os.write(pid_fd, (str(child.pid) + "\n").encode())
+except OSError:
+    pass
+try:
+    os.close(pid_fd)
+except OSError:
+    pass
+def stop_child():
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.waitpid(child.pid, 0)
+    except OSError:
+        pass
 while True:
     try:
         pid, status = os.waitpid(child.pid, os.WNOHANG)
@@ -70,6 +98,9 @@ while True:
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
         os._exit(128 + signum)
+    if stopping:
+        stop_child()
+        os._exit(1)
     try:
         ready, _, _ = select.select([watch_fd], [], [], 0.05)
     except InterruptedError:
@@ -81,9 +112,39 @@ while True:
     except OSError:
         data = b""
     if not data:
-        os.killpg(0, signal.SIGKILL)
+        stop_child()
         os._exit(1)
 """
+
+
+
+def _read_supervisor_child_pid(fd: int) -> int | None:
+    """Read the engine process-group id sent by the POSIX supervisor."""
+    data = bytearray()
+    deadline = time.monotonic() + 1.0
+    while True:
+        wait = deadline - time.monotonic()
+        if wait <= 0:
+            return None
+        try:
+            ready, _, _ = select.select([fd], [], [], wait)
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            return None
+        try:
+            chunk = os.read(fd, 64)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        data.extend(chunk)
+        if b"\n" in data:
+            break
+    try:
+        return int(bytes(data).split(b"\n", 1)[0])
+    except ValueError:
+        return None
 
 
 def _signal_engine_group(state: _EngineGroupState | None, signum: int) -> None:
@@ -428,14 +489,16 @@ def _kill_engine_process_group(transport: asyncio.SubprocessTransport) -> None:
                 check=False,
             )
         return
+    # Ask the supervisor to kill the engine group and reap its child before
+    # it exits. Killing the supervisor first leaves the engine adopted by a
+    # subreaper caller as an unreaped zombie (#324 follow-up).
     try:
-        os.killpg(pid, signal.SIGKILL)
+        os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         return
     except PermissionError:
-        # A group whose leader has already exited can refuse the group signal.
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGTERM)
 
 
 def _task_cancellation_count(task: object | None) -> int:
@@ -751,6 +814,9 @@ class UciChessAgent:
         }
         death_write_fd: int | None = None
         death_read_fd: int | None = None
+        pid_write_fd: int | None = None
+        pid_read_fd: int | None = None
+        engine_pid: int | None = None
         if os.name == "posix":
             # A supervisor owns the engine process group and watches a pipe
             # held by this process. When this process dies (for example from
@@ -758,35 +824,74 @@ class UciChessAgent:
             # the pipe closes and the supervisor kills the whole group,
             # including engine descendants started by a non-exec wrapper.
             death_read_fd, death_write_fd = os.pipe()
+            pid_read_fd, pid_write_fd = os.pipe()
             command = [
                 sys.executable,
                 "-c",
                 _POSIX_SUPERVISOR,
                 str(self.executable),
                 str(death_read_fd),
+                str(pid_write_fd),
             ]
-            popen_kwargs["pass_fds"] = (death_read_fd,)
+            popen_kwargs["pass_fds"] = (death_read_fd, pid_write_fd)
         try:
             try:
-                transport, engine = await asyncio.wait_for(
-                    chess.engine.UciProtocol.popen(command, **popen_kwargs),
-                    timeout=remaining_seconds(deadline),
+                popen_task = asyncio.ensure_future(
+                    chess.engine.UciProtocol.popen(command, **popen_kwargs)
                 )
+                try:
+                    done, _ = await asyncio.wait(
+                        {popen_task},
+                        timeout=remaining_seconds(deadline),
+                    )
+                except BaseException:
+                    if death_write_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(death_write_fd)
+                        death_write_fd = None
+                    popen_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await popen_task
+                    raise
+                if not done:
+                    # Close the watch pipe before cancelling transport startup:
+                    # the supervisor kills and reaps the engine group, so pipe
+                    # cleanup cannot wait for a still-running engine.
+                    if death_write_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(death_write_fd)
+                        death_write_fd = None
+                    popen_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await popen_task
+                    raise TimeoutError
+                transport, engine = popen_task.result()
+                if pid_write_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(pid_write_fd)
+                    pid_write_fd = None
+                if pid_read_fd is not None:
+                    engine_pid = _read_supervisor_child_pid(pid_read_fd)
             except BaseException:
                 if death_write_fd is not None:
                     with contextlib.suppress(OSError):
                         os.close(death_write_fd)
+                    death_write_fd = None
                 raise
         finally:
-            if death_read_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(death_read_fd)
+            for fd in (death_read_fd, pid_read_fd, pid_write_fd):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
         group_state = _ENGINE_GROUP.get()
         if group_state is not None:
-            process = transport.get_extra_info("subprocess")
-            pid = getattr(process, "pid", None)
-            if isinstance(pid, int) and pid > 0:
-                group_state.pid = pid
+            if isinstance(engine_pid, int) and engine_pid > 0:
+                group_state.pid = engine_pid
+            else:
+                process = transport.get_extra_info("subprocess")
+                pid = getattr(process, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    group_state.pid = pid
         search = asyncio.create_task(self._search(engine, board))
         try:
             while True:
@@ -811,6 +916,13 @@ class UciChessAgent:
             except Exception:
                 pass
             finally:
+                # Let the supervisor kill and reap the engine before closing
+                # the transport: close() kills its direct child immediately.
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(engine.returncode),
+                        timeout=3.0,
+                    )
                 transport.close()
                 try:
                     await engine.returncode
