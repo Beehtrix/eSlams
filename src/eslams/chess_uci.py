@@ -40,6 +40,7 @@ _deferred_loop_signals: list[tuple[object, object, int]] = []
 _forwarded_loop_signals: set[int] = set()
 _loop_installed_handlers: dict[int, object] = {}
 _suppressed_loop_deliveries: set[int] = set()
+_preinstalled_loop_signals: list[int] = []
 
 
 class _EngineGroupState:
@@ -123,7 +124,6 @@ while True:
         stop_child()
         os._exit(1)
 """
-
 
 
 def _read_pid_lines(fd: int, count: int, deadline: float) -> list[int]:
@@ -356,6 +356,56 @@ def _loop_signal_handle(
     return _loop_signal_entry(signum)
 
 
+def _capture_preinstalled_loop_signals(
+    loop: object,
+    forwarded_signals: set[int],
+) -> None:
+    """Drain wakeup bytes queued before forwarding was installed.
+
+    Bytes for forwarded loop-owned signals are held so their callbacks can be
+    dispatched without granting a suppression credit that belongs to a later
+    native handler invocation. All other bytes go back to the loop's own
+    signal processing immediately.
+    """
+    wakeup_socket = getattr(loop, "_ssock", None)
+    recv = getattr(wakeup_socket, "recv", None)
+    if recv is None:
+        return
+    preinstalled: list[int] = []
+    others = bytearray()
+    try:
+        while True:
+            byte = recv(1)
+            if not byte:
+                break
+            if byte[0] in forwarded_signals:
+                preinstalled.append(byte[0])
+            else:
+                others.extend(byte)
+    except (BlockingIOError, InterruptedError, OSError):
+        pass
+    if preinstalled:
+        _preinstalled_loop_signals.extend(preinstalled)
+    if others:
+        process_data = getattr(loop, "_process_self_data", None)
+        if callable(process_data):
+            process_data(bytes(others))
+
+
+def _flush_preinstalled_loop_signals() -> None:
+    if not _preinstalled_loop_signals:
+        return
+    signals = bytes(_preinstalled_loop_signals)
+    _preinstalled_loop_signals.clear()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    process_data = getattr(loop, "_process_self_data", None)
+    if callable(process_data):
+        process_data(signals)
+
+
 def _consume_loop_signal_delivery(loop: object, signum: int) -> list[int]:
     """Remove the wakeup byte that would dispatch this signal a second time.
 
@@ -430,6 +480,22 @@ def _dispatch_loop_signal(signum: int, loop_owned: bool) -> bool:
     drained = _consume_loop_signal_delivery(loop, signum) or ()
     pending_entries: list[tuple[object, object, int]] = []
     unhandled = bytearray()
+    preinstalled = list(_preinstalled_loop_signals)
+    _preinstalled_loop_signals.clear()
+    for other in preinstalled:
+        other_found = _loop_signal_entry(other)
+        if (
+            other in _forwarded_loop_signals
+            and other_found is not None
+            and getattr(other_found[1], "_callback", None) is not None
+        ):
+            # A pre-installation byte still represents a real signal and runs
+            # its callback, but no native handler invocation stays pending for
+            # it, so it must not grant a suppression credit.
+            pending_entries.append((other_found[0], other_found[1], other))
+            continue
+        if other:
+            unhandled.append(other)
     for other in drained:
         if other in _forwarded_loop_signals:
             other_found = _loop_signal_entry(other)
@@ -725,6 +791,20 @@ class UciChessAgent:
                         candidate = getattr(signal, name, None)
                         if candidate is not None:
                             signal_specs.append(candidate)
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is not None:
+                    owned: set[int] = set()
+                    for sig in signal_specs:
+                        try:
+                            current_handler = signal.getsignal(sig)
+                        except (OSError, ValueError):
+                            continue
+                        if _loop_signal_handle(sig, current_handler) is not None:
+                            owned.add(sig)
+                    _capture_preinstalled_loop_signals(running_loop, owned)
                 for sig in signal_specs:
                     try:
                         previous = signal.getsignal(sig)
@@ -850,6 +930,7 @@ class UciChessAgent:
                 _forwarded_loop_signals.clear()
                 _loop_installed_handlers.clear()
                 _suppressed_loop_deliveries.clear()
+            _flush_preinstalled_loop_signals()
             executor.shutdown(wait=True)
         if termination_signal is not None:
             previous = previous_handlers.get(
@@ -881,38 +962,50 @@ class UciChessAgent:
         pid_write_fd: int | None = None
         pid_read_fd: int | None = None
         engine_pid: int | None = None
-        if os.name == "posix":
-            # A supervisor owns the engine process group and watches a pipe
-            # held by this process. When this process dies (for example from
-            # SIGTERM in a worker thread, where Python handlers cannot run),
-            # the pipe closes and the supervisor kills the whole group,
-            # including engine descendants started by a non-exec wrapper.
-            death_read_fd, death_write_fd = os.pipe()
-            pid_read_fd, pid_write_fd = os.pipe()
-            command = [
-                sys.executable,
-                "-c",
-                _POSIX_SUPERVISOR,
-                str(self.executable),
-                str(death_read_fd),
-                str(pid_write_fd),
-            ]
-            popen_kwargs["pass_fds"] = (death_read_fd, pid_write_fd)
         try:
+            if os.name == "posix":
+                # A supervisor owns the engine process group and watches a pipe
+                # held by this process. When this process dies (for example from
+                # SIGTERM in a worker thread, where Python handlers cannot run),
+                # the pipe closes and the supervisor kills the whole group,
+                # including engine descendants started by a non-exec wrapper.
+                death_read_fd, death_write_fd = os.pipe()
+                pid_read_fd, pid_write_fd = os.pipe()
+                command = [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _POSIX_SUPERVISOR,
+                    str(self.executable),
+                    str(death_read_fd),
+                    str(pid_write_fd),
+                ]
+                popen_kwargs["pass_fds"] = (death_read_fd, pid_write_fd)
             try:
                 popen_task = asyncio.ensure_future(
                     chess.engine.UciProtocol.popen(command, **popen_kwargs)
                 )
+                supervisor_pid: int | None = None
                 try:
                     done, _ = await asyncio.wait(
                         {popen_task},
                         timeout=remaining_seconds(deadline),
                     )
                 except BaseException:
+                    # On startup interruption, close the watch pipe and let the
+                    # supervisor kill and reap the engine group before
+                    # cancelling transport startup, as on the deadline path.
                     if death_write_fd is not None:
+                        if pid_read_fd is not None:
+                            supervisor_pid = _read_pid_line(
+                                pid_read_fd,
+                                time.monotonic() + 0.25,
+                            )
                         with contextlib.suppress(OSError):
                             os.close(death_write_fd)
                         death_write_fd = None
+                    if supervisor_pid is not None and os.name == "posix":
+                        _wait_for_supervisor_exit(supervisor_pid, 2.0)
                     popen_task.cancel()
                     with contextlib.suppress(BaseException):
                         await popen_task
@@ -923,7 +1016,6 @@ class UciChessAgent:
                     # Cancelling first runs transport.close(), which can SIGKILL
                     # the supervisor before it handles the pipe EOF, leaving the
                     # detached engine holding its stdout open.
-                    supervisor_pid: int | None = None
                     if death_write_fd is not None:
                         if pid_read_fd is not None:
                             supervisor_pid = _read_pid_line(
@@ -990,23 +1082,28 @@ class UciChessAgent:
             except Exception:
                 pass
             finally:
-                # Let the supervisor kill and reap the engine before closing
-                # the transport: close() kills its direct child immediately.
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                    await asyncio.wait_for(
-                        asyncio.shield(engine.returncode),
-                        timeout=3.0,
-                    )
-                transport.close()
                 try:
+                    # Let the supervisor kill and reap the engine before closing
+                    # the transport: close() kills its direct child immediately.
+                    try:
+                        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                            await asyncio.wait_for(
+                                asyncio.shield(engine.returncode),
+                                timeout=3.0,
+                            )
+                    finally:
+                        # Cancellation while waiting must still close the
+                        # transport and release the watch-pipe descriptor.
+                        transport.close()
+                        if death_write_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(death_write_fd)
+                            death_write_fd = None
+                        if group_state is not None:
+                            group_state.pid = None
                     await engine.returncode
                 finally:
                     await asyncio.gather(search, return_exceptions=True)
-                    if group_state is not None:
-                        group_state.pid = None
-                    if death_write_fd is not None:
-                        with contextlib.suppress(OSError):
-                            os.close(death_write_fd)
 
     async def _search(
         self,

@@ -749,7 +749,9 @@ def test_uci_async_caller_stops_when_loop_handler_cancels_task(tmp_path: Path) -
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX script and PID checks")
-def test_uci_no_loop_sync_caller_preserves_search_when_saved_handler_returns(tmp_path: Path) -> None:
+def test_uci_no_loop_sync_caller_preserves_search_when_saved_handler_returns(
+    tmp_path: Path,
+) -> None:
     engine = tmp_path / "fake-search"
     engine.write_text(
         f"#!{sys.executable}\n"
@@ -1695,7 +1697,11 @@ def test_dispatch_clears_deferred_handles_when_callback_aborts(
 
 def _reset_loop_signal_state(module: object) -> None:
     module._forwarded_loop_signals.clear()
-    for name in ("_suppressed_loop_deliveries", "_drained_forwarded_signals"):
+    for name in (
+        "_suppressed_loop_deliveries",
+        "_drained_forwarded_signals",
+        "_preinstalled_loop_signals",
+    ):
         value = getattr(module, name, None)
         if value is not None:
             value.clear()
@@ -1749,6 +1755,81 @@ def test_dispatch_suppresses_one_delivery_for_coalesced_wakeup_bytes(
         assert calls == ["hup", "term", "term"]
         assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
         assert calls == ["hup", "term", "term", "term"]
+    finally:
+        _reset_loop_signal_state(chess_uci)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_dispatch_preinstalled_wakeup_byte_runs_without_suppression_credit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eslams.chess_uci as chess_uci
+
+    calls: list[str] = []
+
+    class _Handle:
+        def __init__(self, tag: str) -> None:
+            self._callback = staticmethod(lambda: calls.append(tag))
+
+    class _Loop:
+        pass
+
+    handles = {signal.SIGHUP: _Handle("hup"), signal.SIGTERM: _Handle("term")}
+    loop = _Loop()
+    monkeypatch.setattr(
+        chess_uci,
+        "_loop_signal_entry",
+        lambda signum: (loop, handles[signum]) if signum in handles else None,
+    )
+    monkeypatch.setattr(
+        chess_uci,
+        "_consume_loop_signal_delivery",
+        lambda _loop, _signum: [],
+    )
+    _reset_loop_signal_state(chess_uci)
+    try:
+        chess_uci._forwarded_loop_signals.update({signal.SIGHUP, signal.SIGTERM})
+        chess_uci._preinstalled_loop_signals.append(signal.SIGTERM)
+        assert chess_uci._dispatch_loop_signal(signal.SIGHUP, True) is True
+        assert calls == ["hup", "term"]
+        # The pre-installation TERM byte has no pending native handler
+        # invocation, so it must not leave a credit for the next real TERM.
+        assert chess_uci._suppressed_loop_deliveries == set()
+        assert chess_uci._dispatch_loop_signal(signal.SIGTERM, True) is True
+        assert calls == ["hup", "term", "term"]
+    finally:
+        _reset_loop_signal_state(chess_uci)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+def test_capture_preinstalled_wakeup_bytes_keeps_forwarded_only() -> None:
+    import eslams.chess_uci as chess_uci
+
+    class _Socket:
+        def __init__(self, data: bytes) -> None:
+            self.data = bytearray(data)
+
+        def recv(self, count: int) -> bytes:
+            if not self.data:
+                raise BlockingIOError
+            chunk = bytes(self.data[:count])
+            del self.data[:count]
+            return chunk
+
+    class _Loop:
+        def __init__(self, data: bytes) -> None:
+            self._ssock = _Socket(data)
+            self.processed: list[bytes] = []
+
+        def _process_self_data(self, data: bytes) -> None:
+            self.processed.append(bytes(data))
+
+    loop = _Loop(bytes([signal.SIGTERM, signal.SIGUSR1, 0]))
+    _reset_loop_signal_state(chess_uci)
+    try:
+        chess_uci._capture_preinstalled_loop_signals(loop, {signal.SIGTERM})
+        assert chess_uci._preinstalled_loop_signals == [signal.SIGTERM]
+        assert loop.processed == [bytes([signal.SIGUSR1, 0])]
     finally:
         _reset_loop_signal_state(chess_uci)
 
